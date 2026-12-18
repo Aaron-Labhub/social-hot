@@ -1,0 +1,1008 @@
+#!/usr/bin/env python3
+"""social-hot: 12-platform public hot-list / trending fetcher (stdlib only).
+
+Platforms
+  Free, zero-config : bilibili douyin weibo zhihu xiaohongshu kuaishou wechat x
+  Free best-effort  : tiktok (TikWM), youtube (trending HTML), reddit (public JSON)
+  Official key      : youtube (YOUTUBE_API_KEY), reddit (REDDIT_CLIENT_ID/SECRET),
+                      threads (THREADS_ACCESS_TOKEN)
+
+Usage
+  python3 -IB scripts/hot.py platforms
+  python3 -IB scripts/hot.py doctor
+  python3 -IB scripts/hot.py fetch bilibili --limit 10
+  python3 -IB scripts/hot.py fetch all --limit 5 --format json
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import gzip
+import html as html_lib
+import json
+import os
+import re
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from datetime import datetime, timezone, timedelta
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+__version__ = "0.1.0"
+
+UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
+)
+CN_TZ = timezone(timedelta(hours=8))
+
+# slug, display name, path type, note
+PLATFORMS: List[Tuple[str, str, str, str]] = [
+    ("bilibili", "B站", "free", "综合热门视频榜"),
+    ("douyin", "抖音", "free", "总热榜（含置顶）"),
+    ("weibo", "微博", "free", "热搜总榜"),
+    ("zhihu", "知乎", "free", "热榜 30 条"),
+    ("xiaohongshu", "小红书", "free", "rednote trends SSR"),
+    ("kuaishou", "快手", "free", "visionHotRank"),
+    ("wechat", "微信公众号", "free", "精选文章列表（非严格热榜）"),
+    ("x", "X", "free", "FxTwitter trends（美国区）"),
+    ("tiktok", "TikTok", "free-risky", "TikWM feed/list（易被 403）"),
+    ("youtube", "YouTube", "key-or-html", "官方 API 优先，公开 trending 页兜底"),
+    ("reddit", "Reddit", "key-or-json", "官方 OAuth 优先，公开 hot.json 兜底"),
+    ("threads", "Threads", "key-only", "仅官方 trending_topics，需 THREADS_ACCESS_TOKEN"),
+]
+
+PLATFORM_ORDER = [p[0] for p in PLATFORMS]
+PLATFORM_NAMES = {p[0]: p[1] for p in PLATFORMS}
+PLATFORM_KIND = {p[0]: p[2] for p in PLATFORMS}
+
+BROWSER_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+
+
+class FetchError(RuntimeError):
+    """Raised when a platform route cannot be fetched."""
+
+
+# Explicit proxy override, e.g. "http://127.0.0.1:7890". When unset, environment
+# proxy variables are ignored (direct connection), matching verified behaviour.
+_PROXY: Optional[str] = None
+
+
+def set_proxy(proxy: Optional[str]) -> None:
+    global _PROXY
+    _PROXY = proxy.strip() if proxy else None
+
+
+# --------------------------------------------------------------------------- #
+# HTTP helpers
+# --------------------------------------------------------------------------- #
+
+def _request_once(
+    method: str, url: str, headers: Dict[str, str], body: Optional[bytes], timeout: float,
+) -> Tuple[int, bytes, Dict[str, str]]:
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    ctx = ssl.create_default_context()
+    if _PROXY:
+        handler = urllib.request.ProxyHandler({"http": _PROXY, "https": _PROXY})
+    else:
+        handler = urllib.request.ProxyHandler({})
+    opener = urllib.request.build_opener(handler, urllib.request.HTTPSHandler(context=ctx))
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read()
+        status = resp.status
+        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+    encoding = resp_headers.get("content-encoding", "").lower()
+    if "gzip" in encoding:
+        raw = gzip.decompress(raw)
+    elif "deflate" in encoding:
+        raw = zlib.decompress(raw)
+    return status, raw, resp_headers
+
+
+def http_request(
+    method: str,
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[bytes] = None,
+    timeout: float = 15.0,
+    retries: int = 1,
+) -> Tuple[int, bytes, Dict[str, str]]:
+    req_headers = {"User-Agent": UA}
+    if headers:
+        req_headers.update({k: v for k, v in headers.items() if v is not None})
+    host = urllib.parse.urlsplit(url).netloc
+    last_error: Optional[Exception] = None
+    for attempt in range(retries + 1):
+        try:
+            return _request_once(method, url, req_headers, body, timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code >= 500 and attempt < retries:
+                last_error = exc
+                time.sleep(0.6 * (attempt + 1))
+                continue
+            raise FetchError(f"HTTP {exc.code} from {host}") from exc
+        except (urllib.error.URLError, OSError, ssl.SSLError, TimeoutError) as exc:
+            last_error = exc
+            if attempt < retries:
+                time.sleep(0.6 * (attempt + 1))
+                continue
+            raise FetchError(f"Network error for {host}: {exc}") from exc
+    raise FetchError(f"Network error for {host}: {last_error}")
+
+
+def http_text(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 15.0) -> str:
+    status, raw, _ = http_request("GET", url, headers, None, timeout)
+    if status != 200:
+        raise FetchError(f"HTTP {status} from {urllib.parse.urlsplit(url).netloc}")
+    return raw.decode("utf-8", errors="replace")
+
+
+def http_json(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 15.0,
+) -> Any:
+    text = http_text(url, headers, timeout)
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise FetchError(f"Non-JSON response from {urllib.parse.urlsplit(url).netloc}") from exc
+
+
+# --------------------------------------------------------------------------- #
+# Text / JSON helpers
+# --------------------------------------------------------------------------- #
+
+def clean(value: Any, max_chars: int = 500) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html_lib.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return None
+    return text[:max_chars]
+
+
+def to_int(value: Any) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = str(value).strip().replace(",", "")
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(万|亿|w|k|m)?", text, re.IGNORECASE)
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = (m.group(2) or "").lower()
+    num *= {"万": 1e4, "w": 1e4, "亿": 1e8, "k": 1e3, "m": 1e6}.get(unit, 1)
+    return int(num)
+
+
+def unix_to_iso(value: Any) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return clean(value, 40)
+    if num > 1e12:
+        num /= 1000.0
+    try:
+        return datetime.fromtimestamp(num, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _balanced_end(text: str, start: int) -> Optional[int]:
+    """Return index just past the JSON object/array starting at text[start]."""
+    open_ch = text[start]
+    close_ch = "}" if open_ch == "{" else "]"
+    depth = 0
+    in_str = False
+    escape = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
+def extract_json_after(text: str, marker: str) -> Any:
+    """Extract a JSON/JS object literal following marker (tolerates JS `undefined`)."""
+    idx = text.find(marker)
+    if idx < 0:
+        return None
+    tail = text[idx + len(marker):]
+    start = None
+    for i, ch in enumerate(tail):
+        if ch in "{[":
+            start = i
+            break
+    if start is None:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(tail[start:])
+        return obj
+    except ValueError:
+        pass
+    end = _balanced_end(tail, start)
+    if end is None:
+        return None
+    chunk = tail[start:end]
+    chunk = re.sub(r"\bnew\s+Set\(\[[^\]]*\]\)", "[]", chunk)
+    chunk = re.sub(r"\bnew\s+Map\([^)]*\)", "{}", chunk)
+    chunk = re.sub(r"\bnew\s+Date\([^)]*\)", "null", chunk)
+    chunk = re.sub(r"\bundefined\b", "null", chunk)
+    chunk = re.sub(r"\bNaN\b", "null", chunk)
+    try:
+        return json.loads(chunk)
+    except ValueError:
+        return None
+
+
+def now_iso() -> str:
+    return datetime.now(tz=CN_TZ).isoformat(timespec="seconds")
+
+
+def item(
+    rank: int,
+    title: Any,
+    url: Optional[str] = None,
+    *,
+    text: Any = None,
+    author: Any = None,
+    heat: Any = None,
+    heat_label: Optional[str] = None,
+    metrics: Optional[Dict[str, Any]] = None,
+    published_at: Optional[str] = None,
+    platform_rank: Any = None,
+) -> Dict[str, Any]:
+    return {
+        "rank": rank,
+        "title": clean(title, 200) or "",
+        "url": url,
+        "text": clean(text, 300),
+        "author": clean(author, 80),
+        "heat": to_int(heat),
+        "heat_label": heat_label,
+        "metrics": metrics or {},
+        "published_at": published_at,
+        "platform_rank": platform_rank if platform_rank is not None else rank,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Free adapters (verified 2026-12-18)
+# --------------------------------------------------------------------------- #
+
+def hot_bilibili(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    url = f"https://api.bilibili.com/x/web-interface/popular?ps={min(limit, 50)}&pn=1"
+    payload = http_json(url, {"Referer": "https://www.bilibili.com/", **BROWSER_HEADERS}, timeout)
+    if payload.get("code") != 0:
+        raise FetchError("Bilibili popular chart is unavailable")
+    rows = (payload.get("data") or {}).get("list") or []
+    out = []
+    for idx, row in enumerate(rows[:limit], 1):
+        stat = row.get("stat") or {}
+        owner = row.get("owner") or {}
+        bvid = str(row.get("bvid") or "")
+        out.append(item(
+            idx, row.get("title"),
+            f"https://www.bilibili.com/video/{bvid}/" if bvid else None,
+            text=row.get("desc"), author=owner.get("name"),
+            heat=stat.get("view"), heat_label=f"播放 {stat.get('view')}",
+            metrics={"views": stat.get("view"), "likes": stat.get("like"),
+                     "comments": stat.get("reply"), "shares": stat.get("share"),
+                     "bookmarks": stat.get("favorite")},
+            published_at=unix_to_iso(row.get("pubdate")),
+        ))
+    if not out:
+        raise FetchError("Bilibili popular chart returned no entries")
+    return out, "bilibili_popular_api"
+
+
+def hot_douyin(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    params = {
+        "device_platform": "webapp", "aid": "6383", "channel": "channel_pc_web",
+        "detail_list": "1", "version_code": "170400", "version_name": "17.4.0",
+        "board_type": "0",
+    }
+    url = "https://www.douyin.com/aweme/v1/web/hot/search/list/?" + urllib.parse.urlencode(params)
+    payload = http_json(url, {"Referer": "https://www.douyin.com/hot", **BROWSER_HEADERS}, timeout)
+    words = list((payload.get("data") or {}).get("word_list") or [])
+    if not words:
+        raise FetchError("Douyin public hot chart returned no entries")
+    out = []
+    for idx, entry in enumerate(words[:limit], 1):
+        word = clean(entry.get("word"), 200)
+        if not word:
+            continue
+        sid = entry.get("sentence_id") or word
+        out.append(item(
+            idx, word, f"https://www.douyin.com/hot/{urllib.parse.quote(str(sid))}",
+            text=entry.get("hot_tag") or entry.get("label"),
+            heat=entry.get("hot_value"),
+            heat_label=f"热度 {entry.get('hot_value')}",
+            published_at=unix_to_iso(entry.get("event_time")),
+            platform_rank=entry.get("position") or idx,
+        ))
+    return out, "douyin_web_hot_api"
+
+
+def hot_weibo(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    url = "https://weibo.com/ajax/statuses/hot_band"
+    payload = http_json(url, {"Referer": "https://weibo.com/hot/search", **BROWSER_HEADERS}, timeout)
+    rows = (payload.get("data") or {}).get("band_list") or []
+    if not rows:
+        raise FetchError("Weibo hot_band returned no entries")
+    out = []
+    for entry in rows:
+        if len(out) >= limit:
+            break
+        if entry.get("is_ad"):
+            continue
+        word = clean(entry.get("word") or entry.get("note"), 200)
+        if not word:
+            continue
+        idx = len(out) + 1
+        out.append(item(
+            idx, word,
+            "https://s.weibo.com/weibo?q=" + urllib.parse.quote("#" + word + "#"),
+            text=entry.get("category") or entry.get("label_name"),
+            heat=entry.get("raw_hot") or entry.get("num"),
+            heat_label=f"热度 {entry.get('raw_hot') or entry.get('num')}",
+            metrics={"category": entry.get("category")},
+            platform_rank=entry.get("realpos") or idx,
+        ))
+    return out, "weibo_ajax_hot_band"
+
+
+def hot_zhihu(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    url = f"https://api.zhihu.com/topstory/hot-list?limit={min(limit, 50)}"
+    payload = http_json(url, {"Accept": "application/json", **BROWSER_HEADERS}, timeout)
+    rows = payload.get("data") or []
+    if not rows:
+        raise FetchError("Zhihu hot list returned no entries")
+    out = []
+    for idx, row in enumerate(rows[:limit], 1):
+        target = row.get("target") or {}
+        qid = target.get("id")
+        raw_url = str(target.get("url") or "")
+        canonical = (
+            f"https://www.zhihu.com/question/{qid}"
+            if qid and ("questions" in raw_url or target.get("type") == "question")
+            else raw_url.replace("api.zhihu.com/questions/", "www.zhihu.com/question/")
+        )
+        detail = str(row.get("detail_text") or "")
+        heat = detail.replace("热度", "").strip() or None
+        out.append(item(
+            idx, target.get("title"), canonical or None,
+            text=target.get("excerpt"),
+            heat=heat, heat_label=detail or None,
+            metrics={"answers": target.get("answer_count"),
+                     "followers": target.get("follower_count")},
+            published_at=unix_to_iso(target.get("created")),
+        ))
+    return out, "zhihu_open_hot_list"
+
+
+def hot_xiaohongshu(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    html_text = http_text(
+        "https://www.rednote.com/en/trends",
+        {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
+        timeout,
+    )
+    state = extract_json_after(html_text, "window.__INITIAL_STATE__=") or {}
+    trends_state = state.get("trends") or {}
+    raw_list: List[dict] = []
+    for key in ("keywords", "trendList", "hotList", "list", "topics", "items"):
+        candidate = trends_state.get(key)
+        if isinstance(candidate, list) and candidate:
+            raw_list = candidate
+            break
+    if not raw_list:
+        for val in trends_state.values():
+            if isinstance(val, list) and val and isinstance(val[0], dict):
+                raw_list = val
+                break
+    if not raw_list:
+        raise FetchError("Xiaohongshu trends state returned no entries")
+    out = []
+    for idx, entry in enumerate(raw_list[:limit], 1):
+        title = clean(entry.get("query") or entry.get("title") or entry.get("name") or entry.get("word"), 200)
+        if not title:
+            continue
+        slug = entry.get("queryId") or entry.get("id") or entry.get("slug") or title
+        out.append(item(
+            idx, title,
+            f"https://www.rednote.com/en/trends?topic={urllib.parse.quote(str(slug), safe='')}",
+            text=entry.get("desc") or entry.get("summary"),
+            heat=entry.get("searchUv"),
+            heat_label=f"搜索人数 {entry.get('searchUv')}",
+            metrics={"search_users": entry.get("searchUv"), "posts": entry.get("noteCount")},
+            platform_rank=entry.get("rank") or idx,
+        ))
+    return out, "xiaohongshu_rednote_en_trends_ssr"
+
+
+def hot_kuaishou(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    query = (
+        "query visionHotRank($page: String) {"
+        "  visionHotRank(page: $page) { result items { rank name hotValue iconUrl photoIds } }"
+        "}"
+    )
+    body = json.dumps({
+        "operationName": "visionHotRank",
+        "variables": {"page": "home"},
+        "query": query,
+    }).encode("utf-8")
+    status, raw, _ = http_request(
+        "POST", "https://www.kuaishou.com/graphql",
+        {"Content-Type": "application/json", "Referer": "https://www.kuaishou.com/?isHome=1",
+         "Origin": "https://www.kuaishou.com", "Accept": "application/json"},
+        body, timeout,
+    )
+    if status != 200:
+        raise FetchError(f"Kuaishou visionHotRank returned HTTP {status}")
+    payload = json.loads(raw.decode("utf-8", errors="replace"))
+    rows = (((payload.get("data") or {}).get("visionHotRank") or {}).get("items")) or []
+    if not rows:
+        raise FetchError("Kuaishou visionHotRank returned no entries")
+    out = []
+    for idx, row in enumerate(rows[:limit], 1):
+        name = clean(row.get("name"), 200)
+        if not name:
+            continue
+        photo_ids = list(row.get("photoIds") or [])
+        url = (
+            f"https://www.kuaishou.com/short-video/{photo_ids[0]}"
+            if photo_ids
+            else f"https://www.kuaishou.com/search/video?searchKey={urllib.parse.quote(name)}"
+        )
+        out.append(item(
+            idx, name, url,
+            heat=row.get("hotValue"), heat_label=f"热度 {row.get('hotValue')}",
+            platform_rank=row.get("rank") or idx,
+        ))
+    return out, "kuaishou_graphql_visionHotRank"
+
+
+def hot_wechat(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    html_text = http_text("https://qnmlgb.tech/", {"Accept": "text/html"}, timeout)
+    pattern = re.compile(
+        r'<a[^>]+href=["\'](https?://mp\.weixin\.qq\.com/s[^"\']+)["\'][^>]*>(.*?)</a>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    seen = set()
+    out = []
+    for href, raw_title in pattern.findall(html_text):
+        url = "https:" + href.split(":", 1)[1].replace("&amp;", "&")
+        title = clean(raw_title, 200)
+        if not title or url in seen:
+            continue
+        seen.add(url)
+        out.append(item(len(out) + 1, title, url))
+        if len(out) >= limit:
+            break
+    if not out:
+        raise FetchError("WeChat curated article list returned no entries")
+    return out, "wechat_curated_articles"
+
+
+def hot_x(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    payload = http_json("https://api.fxtwitter.com/2/trends", {"Accept": "application/json"}, timeout)
+    rows = payload.get("trends") or (payload.get("data") or {}).get("trends") or []
+    out = []
+    if isinstance(rows, list):
+        for idx, entry in enumerate(rows[:limit], 1):
+            if not isinstance(entry, dict):
+                continue
+            name = clean(entry.get("name") or entry.get("title") or entry.get("query"), 200)
+            if not name:
+                continue
+            out.append(item(
+                idx, name,
+                f"https://x.com/search?q={urllib.parse.quote(name)}",
+                text=entry.get("context") or entry.get("category"),
+                heat=entry.get("tweet_volume") or entry.get("posts"),
+                platform_rank=entry.get("rank") or idx,
+            ))
+    if out:
+        return out, "fxtwitter_v2_trends"
+    # fallback: trends24.in HTML
+    html_text = http_text("https://trends24.in/", {"Accept": "text/html"}, timeout)
+    matches = re.findall(
+        r'<a[^>]+href=["\']https?://(?:twitter|x)\.com/search[^"\']*["\'][^>]*>(.*?)</a>',
+        html_text, re.IGNORECASE | re.DOTALL,
+    )
+    seen = set()
+    out = []
+    for raw_name in matches:
+        name = clean(raw_name, 200)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append(item(len(out) + 1, name, f"https://x.com/search?q={urllib.parse.quote(name)}"))
+        if len(out) >= limit:
+            break
+    if not out:
+        raise FetchError("X trends unavailable from both FxTwitter and trends24.in")
+    return out, "trends24_html"
+
+
+# --------------------------------------------------------------------------- #
+# Best-effort free adapters
+# --------------------------------------------------------------------------- #
+
+def hot_tiktok(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    params = urllib.parse.urlencode({"region": (region or "US").upper(), "count": min(limit, 30)})
+    payload = http_json(f"https://www.tikwm.com/api/feed/list?{params}",
+                        {"Accept": "application/json"}, timeout)
+    if payload.get("code") not in (0, None):
+        raise FetchError("TikWM feed/list returned an error code")
+    rows = payload.get("data") or []
+    out = []
+    for idx, row in enumerate(rows[:limit], 1):
+        vid = str(row.get("video_id") or row.get("id") or "")
+        author = row.get("author") or {}
+        handle = clean(author.get("unique_id"), 60)
+        url = f"https://www.tiktok.com/@{handle}/video/{vid}" if handle and vid else None
+        out.append(item(
+            idx, row.get("title"), url,
+            text=row.get("title"), author=author.get("nickname") or handle,
+            heat=row.get("play_count"),
+            metrics={"views": row.get("play_count"), "likes": row.get("digg_count"),
+                     "comments": row.get("comment_count"), "shares": row.get("share_count"),
+                     "bookmarks": row.get("collect_count")},
+            published_at=unix_to_iso(row.get("create_time")),
+        ))
+    if not out:
+        raise FetchError("TikWM feed/list returned no entries")
+    return out, "tikwm_feed_list"
+
+
+def _parse_youtube_html(html_text: str, limit: int) -> List[dict]:
+    data = extract_json_after(html_text, "ytInitialData")
+    if not isinstance(data, dict):
+        return []
+    found: List[dict] = []
+
+    def walk(node: Any) -> None:
+        if len(found) >= limit * 3:
+            return
+        if isinstance(node, dict):
+            if "videoRenderer" in node and isinstance(node["videoRenderer"], dict):
+                found.append(node["videoRenderer"])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(data)
+    out, seen = [], set()
+    for vr in found:
+        vid = vr.get("videoId")
+        if not vid or vid in seen:
+            continue
+        seen.add(vid)
+        title = "".join(r.get("text", "") for r in ((vr.get("title") or {}).get("runs") or []))
+        if not title:
+            title = (vr.get("title") or {}).get("simpleText") or ""
+        channel = "".join(r.get("text", "") for r in (((vr.get("ownerText") or {}).get("runs")) or []))
+        views = (vr.get("viewCountText") or {}).get("simpleText") or ""
+        out.append(item(
+            len(out) + 1, title, f"https://www.youtube.com/watch?v={vid}",
+            text=views or None, author=channel,
+            heat=views or None, heat_label=views or None,
+            published_at=clean((vr.get("publishedTimeText") or {}).get("simpleText"), 60),
+        ))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def hot_youtube(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    region_code = (region or "US").upper()
+    if key:
+        params = urllib.parse.urlencode({
+            "part": "snippet,statistics", "chart": "mostPopular",
+            "regionCode": region_code, "maxResults": min(limit, 50), "key": key,
+        })
+        payload = http_json(f"https://www.googleapis.com/youtube/v3/videos?{params}",
+                            {"Accept": "application/json"}, timeout)
+        out = []
+        for idx, row in enumerate(payload.get("items") or [], 1):
+            snippet = row.get("snippet") or {}
+            stats = row.get("statistics") or {}
+            out.append(item(
+                idx, snippet.get("title"), f"https://www.youtube.com/watch?v={row.get('id')}",
+                text=snippet.get("description"), author=snippet.get("channelTitle"),
+                heat=stats.get("viewCount"), heat_label=f"views {stats.get('viewCount')}",
+                metrics={"views": to_int(stats.get("viewCount")),
+                         "likes": to_int(stats.get("likeCount")),
+                         "comments": to_int(stats.get("commentCount"))},
+                published_at=snippet.get("publishedAt"),
+            ))
+        if out:
+            return out[:limit], "youtube_data_api_v3"
+    # free fallback: public trending page HTML
+    html_text = http_text(
+        f"https://www.youtube.com/feed/trending?gl={urllib.parse.quote(region_code)}&hl=en",
+        {"Accept": "text/html", "Accept-Language": "en-US,en;q=0.9"}, timeout,
+    )
+    out = _parse_youtube_html(html_text, limit)
+    if not out:
+        raise FetchError("YouTube trending HTML parse returned no entries")
+    return out, "youtube_feed_trending_html"
+
+
+def _reddit_items(children: List[dict], limit: int) -> List[dict]:
+    out = []
+    for child in children:
+        row = child.get("data") or {}
+        title = clean(row.get("title"), 200)
+        if not title:
+            continue
+        permalink = row.get("permalink") or ""
+        out.append(item(
+            len(out) + 1, title,
+            f"https://www.reddit.com{permalink}" if permalink else row.get("url"),
+            text=row.get("selftext"), author=row.get("author"),
+            heat=row.get("score"), heat_label=f"score {row.get('score')}",
+            metrics={"score": row.get("score"), "comments": row.get("num_comments"),
+                     "upvote_ratio": row.get("upvote_ratio")},
+            published_at=unix_to_iso(row.get("created_utc")),
+        ))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def hot_reddit(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    client_id = os.environ.get("REDDIT_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("REDDIT_CLIENT_SECRET", "").strip()
+    user_agent = os.environ.get("REDDIT_USER_AGENT", "").strip() or "social-hot/0.1"
+    if client_id and client_secret:
+        auth = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+        status, raw, _ = http_request(
+            "POST", "https://www.reddit.com/api/v1/access_token",
+            {"Authorization": f"Basic {auth}", "User-Agent": user_agent,
+             "Content-Type": "application/x-www-form-urlencoded"},
+            b"grant_type=client_credentials", timeout,
+        )
+        if status != 200:
+            raise FetchError(f"Reddit OAuth token request returned HTTP {status}")
+        token = json.loads(raw.decode("utf-8", errors="replace")).get("access_token")
+        if not token:
+            raise FetchError("Reddit OAuth response contained no access_token")
+        payload = http_json(
+            f"https://oauth.reddit.com/r/all/hot?limit={limit}&raw_json=1",
+            {"Authorization": f"Bearer {token}", "User-Agent": user_agent}, timeout,
+        )
+        children = ((payload.get("data") or {}).get("children")) or []
+        out = _reddit_items(children, limit)
+        if not out:
+            raise FetchError("Reddit OAuth hot returned no entries")
+        return out, "reddit_oauth_r_all_hot"
+    # free fallback: public JSON
+    payload = http_json(
+        f"https://www.reddit.com/r/all/hot.json?limit={limit}&raw_json=1",
+        {"User-Agent": UA, "Accept": "application/json"}, timeout,
+    )
+    children = ((payload.get("data") or {}).get("children")) or []
+    out = _reddit_items(children, limit)
+    if not out:
+        raise FetchError("Reddit public hot.json returned no entries")
+    return out, "reddit_public_hot_json"
+
+
+def hot_threads(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    token = os.environ.get("THREADS_ACCESS_TOKEN", "").strip()
+    if not token:
+        raise FetchError(
+            "Threads hot topics require THREADS_ACCESS_TOKEN "
+            "(Meta Threads API, regions: BR/JP/TW/US/VN); no free public route exists"
+        )
+    region_code = (region or "US").upper()
+    params = urllib.parse.urlencode({"country_code": region_code})
+    payload = http_json(
+        f"https://graph.threads.com/v1.0/trending_topics?{params}",
+        {"Authorization": f"Bearer {token}", "Accept": "application/json"}, timeout,
+    )
+    rows = payload.get("trends", payload.get("data"))
+    if not isinstance(rows, list):
+        raise FetchError("Unrecognized Threads trending_topics response")
+    out = []
+    for idx, row in enumerate(rows, 1):
+        if len(out) >= limit:
+            break
+        if not isinstance(row, dict):
+            continue
+        title = row.get("title") or row.get("name") or row.get("topic")
+        topic = clean(title, 200) if isinstance(title, str) else None
+        if not topic:
+            continue
+        out.append(item(
+            len(out) + 1, topic,
+            f"https://www.threads.com/search?q={urllib.parse.quote(topic, safe='')}",
+            text=row.get("description"),
+            platform_rank=row.get("rank") or idx,
+        ))
+    if not out:
+        raise FetchError("Threads trending_topics returned no entries")
+    return out, "threads_official_trending"
+
+
+ADAPTERS: Dict[str, Callable[[int, str, float], Tuple[List[dict], str]]] = {
+    "bilibili": hot_bilibili,
+    "douyin": hot_douyin,
+    "weibo": hot_weibo,
+    "zhihu": hot_zhihu,
+    "xiaohongshu": hot_xiaohongshu,
+    "kuaishou": hot_kuaishou,
+    "wechat": hot_wechat,
+    "x": hot_x,
+    "tiktok": hot_tiktok,
+    "youtube": hot_youtube,
+    "reddit": hot_reddit,
+    "threads": hot_threads,
+}
+
+
+# --------------------------------------------------------------------------- #
+# Public API
+# --------------------------------------------------------------------------- #
+
+def fetch_hot(platform: str, *, limit: int = 10, region: str = "US", timeout: float = 15.0) -> Dict[str, Any]:
+    slug = platform.strip().lower()
+    if slug not in ADAPTERS:
+        raise ValueError(f"Unknown platform '{platform}'. Choose one of: {', '.join(PLATFORM_ORDER)}")
+    result: Dict[str, Any] = {
+        "platform": slug,
+        "name": PLATFORM_NAMES[slug],
+        "status": "ok",
+        "backend": None,
+        "retrieved_at": now_iso(),
+        "region": region.upper() if slug in {"tiktok", "youtube", "threads"} else None,
+        "count": 0,
+        "items": [],
+        "error": None,
+    }
+    try:
+        items, backend = ADAPTERS[slug](max(1, min(limit, 100)), region, timeout)
+    except Exception as exc:  # noqa: BLE001 - report every failure as data
+        result["status"] = "failed"
+        result["error"] = str(exc)
+        return result
+    result["items"] = items[:limit]
+    result["count"] = len(result["items"])
+    result["backend"] = backend
+    return result
+
+
+def fetch_all(*, limit: int = 10, region: str = "US", timeout: float = 15.0,
+              platforms: Optional[List[str]] = None) -> Dict[str, Any]:
+    slugs = platforms or PLATFORM_ORDER
+    results: Dict[str, Dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(slugs))) as pool:
+        futures = {pool.submit(fetch_hot, slug, limit=limit, region=region, timeout=timeout): slug
+                   for slug in slugs}
+        for future in concurrent.futures.as_completed(futures):
+            slug = futures[future]
+            try:
+                results[slug] = future.result()
+            except Exception as exc:  # noqa: BLE001
+                results[slug] = {
+                    "platform": slug, "name": PLATFORM_NAMES.get(slug, slug),
+                    "status": "failed", "backend": None, "retrieved_at": now_iso(),
+                    "region": None, "count": 0, "items": [], "error": str(exc),
+                }
+    ordered = [results[s] for s in slugs if s in results]
+    ok = sum(1 for r in ordered if r["status"] == "ok")
+    return {
+        "generated_at": now_iso(),
+        "limit": limit,
+        "summary": {"total": len(ordered), "ok": ok, "failed": len(ordered) - ok},
+        "platforms": ordered,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Rendering
+# --------------------------------------------------------------------------- #
+
+def render_platform_md(result: Dict[str, Any]) -> str:
+    lines = [f"## {result['name']} `{result['platform']}` — {result['status']} ({result['count']})"]
+    if result["status"] == "failed":
+        lines.append(f"- error: {result['error']}")
+        return "\n".join(lines)
+    lines.append(f"- backend: `{result['backend']}` | retrieved_at: {result['retrieved_at']}")
+    for it in result["items"]:
+        heat = it.get("heat_label") or (f"heat {it['heat']}" if it.get("heat") is not None else "")
+        meta = " | ".join(x for x in [it.get("author"), heat] if x)
+        line = f"{it['rank']}. {it['title']}"
+        if meta:
+            line += f" — {meta}"
+        if it.get("url"):
+            line += f" <{it['url']}>"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def render_all_md(data: Dict[str, Any]) -> str:
+    s = data["summary"]
+    lines = [
+        "# 各平台热榜",
+        "",
+        f"- 生成时间：{data['generated_at']} | 每平台前 {data['limit']} 条 | 成功 {s['ok']}/{s['total']}",
+        "",
+        "| 平台 | 状态 | 条数 | 来源 | 说明 |",
+        "|---|---|---|---|---|",
+    ]
+    for r in data["platforms"]:
+        note = "OK" if r["status"] == "ok" else (r.get("error") or "")
+        lines.append(f"| {r['name']} `{r['platform']}` | {r['status']} | {r['count']} | "
+                     f"{r.get('backend') or '-'} | {note.replace('|', '/')} |")
+    lines.append("")
+    for r in data["platforms"]:
+        if r["status"] == "ok":
+            lines.append(render_platform_md(r))
+            lines.append("")
+    failed = [r for r in data["platforms"] if r["status"] != "ok"]
+    if failed:
+        lines.append("## 失败平台")
+        for r in failed:
+            lines.append(f"- **{r['name']}** `{r['platform']}`: {r.get('error')}")
+    return "\n".join(lines).strip() + "\n"
+
+
+def platforms_md() -> str:
+    lines = [
+        "# social-hot 支持平台",
+        "",
+        "| 平台 | slug | 路径 | 说明 | 所需凭据 |",
+        "|---|---|---|---|---|",
+    ]
+    needs = {
+        "youtube": "可选 YOUTUBE_API_KEY（无则抓公开 trending 页）",
+        "reddit": "可选 REDDIT_CLIENT_ID/SECRET（无则用公开 hot.json）",
+        "threads": "必需 THREADS_ACCESS_TOKEN",
+        "tiktok": "无（TikWM，可能 403）",
+    }
+    for slug, name, kind, note in PLATFORMS:
+        lines.append(f"| {name} | `{slug}` | {kind} | {note} | {needs.get(slug, '无')} |")
+    return "\n".join(lines) + "\n"
+
+
+def doctor_payload() -> Dict[str, Any]:
+    env = {
+        "YOUTUBE_API_KEY": bool(os.environ.get("YOUTUBE_API_KEY", "").strip()),
+        "REDDIT_CLIENT_ID": bool(os.environ.get("REDDIT_CLIENT_ID", "").strip()),
+        "REDDIT_CLIENT_SECRET": bool(os.environ.get("REDDIT_CLIENT_SECRET", "").strip()),
+        "THREADS_ACCESS_TOKEN": bool(os.environ.get("THREADS_ACCESS_TOKEN", "").strip()),
+    }
+    rows = []
+    for slug, name, kind, note in PLATFORMS:
+        if slug == "threads":
+            ready = env["THREADS_ACCESS_TOKEN"]
+            hint = "set THREADS_ACCESS_TOKEN" if not ready else "ready"
+        elif slug == "youtube":
+            ready = True
+            hint = "official API" if env["YOUTUBE_API_KEY"] else "free HTML fallback"
+        elif slug == "reddit":
+            ready = True
+            hint = "official OAuth" if (env["REDDIT_CLIENT_ID"] and env["REDDIT_CLIENT_SECRET"]) else "free JSON fallback"
+        else:
+            ready = True
+            hint = "free"
+        rows.append({"platform": slug, "name": name, "kind": kind, "ready": bool(ready),
+                     "mode": hint, "note": note})
+    return {"version": __version__, "env": env, "platforms": rows}
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="social-hot",
+        description="Fetch public hot lists / trending topics across 12 social platforms.",
+    )
+    parser.add_argument("--version", action="version", version=f"social-hot {__version__}")
+    parser.add_argument("--proxy", default=os.environ.get("SOCIAL_HOT_PROXY") or None,
+                        help="Explicit HTTP(S) proxy URL; by default env proxies are ignored")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_platforms = sub.add_parser("platforms", help="List supported platforms")
+    p_platforms.add_argument("--format", choices=["markdown", "json"], default="markdown")
+
+    p_doctor = sub.add_parser("doctor", help="Show credential / route readiness")
+    p_doctor.add_argument("--format", choices=["markdown", "json"], default="markdown")
+
+    p_fetch = sub.add_parser("fetch", help="Fetch hot list for one platform or all")
+    p_fetch.add_argument("platform", help="Platform slug, or 'all'")
+    p_fetch.add_argument("--limit", type=int, default=10)
+    p_fetch.add_argument("--region", default="US", help="Region for tiktok/youtube/threads (default US)")
+    p_fetch.add_argument("--timeout", type=float, default=15.0)
+    p_fetch.add_argument("--format", choices=["markdown", "json"], default="markdown")
+
+    args = parser.parse_args(argv)
+    set_proxy(args.proxy)
+
+    if args.cmd == "platforms":
+        if args.format == "json":
+            print(json.dumps({
+                "version": __version__,
+                "platforms": [{"slug": s, "name": n, "kind": k, "note": note}
+                              for s, n, k, note in PLATFORMS],
+            }, ensure_ascii=False, indent=2))
+        else:
+            sys.stdout.write(platforms_md())
+        return 0
+
+    if args.cmd == "doctor":
+        data = doctor_payload()
+        if args.format == "json":
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(f"social-hot {data['version']}")
+            print("env:", ", ".join(f"{k}={'set' if v else 'missing'}" for k, v in data["env"].items()))
+            for row in data["platforms"]:
+                print(f"- {row['name']:<10} {row['platform']:<12} ready={str(row['ready']):<5} mode={row['mode']}")
+        return 0
+
+    if args.cmd == "fetch":
+        target = args.platform.strip().lower()
+        if target == "all":
+            data = fetch_all(limit=args.limit, region=args.region, timeout=args.timeout)
+            if args.format == "json":
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+            else:
+                sys.stdout.write(render_all_md(data))
+            return 0 if data["summary"]["ok"] > 0 else 2
+        if target not in ADAPTERS:
+            print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
+            return 2
+        result = fetch_hot(target, limit=args.limit, region=args.region, timeout=args.timeout)
+        if args.format == "json":
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            sys.stdout.write(render_platform_md(result) + "\n")
+        return 0 if result["status"] == "ok" else 2
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
