@@ -34,7 +34,7 @@ import zlib
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -76,11 +76,20 @@ class FetchError(RuntimeError):
 # Explicit proxy override, e.g. "http://127.0.0.1:7890". When unset, environment
 # proxy variables are ignored (direct connection), matching verified behaviour.
 _PROXY: Optional[str] = None
+_CACHE_MINUTES: int = 0
+_CACHE_DIR: str = os.path.join(os.path.expanduser("~"), ".cache", "social-hot")
 
 
 def set_proxy(proxy: Optional[str]) -> None:
     global _PROXY
     _PROXY = proxy.strip() if proxy else None
+
+
+def set_cache(minutes: int, directory: Optional[str] = None) -> None:
+    global _CACHE_MINUTES, _CACHE_DIR
+    _CACHE_MINUTES = max(0, int(minutes or 0))
+    if directory:
+        _CACHE_DIR = os.path.expanduser(directory)
 
 
 # --------------------------------------------------------------------------- #
@@ -548,7 +557,10 @@ def hot_x(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
     if out:
         return out, "fxtwitter_v2_trends"
     # fallback: trends24.in HTML
-    html_text = http_text("https://trends24.in/", {"Accept": "text/html"}, timeout)
+    try:
+        html_text = http_text("https://trends24.in/", {"Accept": "text/html"}, timeout)
+    except FetchError:
+        html_text = ""
     matches = re.findall(
         r'<a[^>]+href=["\']https?://(?:twitter|x)\.com/search[^"\']*["\'][^>]*>(.*?)</a>',
         html_text, re.IGNORECASE | re.DOTALL,
@@ -563,9 +575,39 @@ def hot_x(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
         out.append(item(len(out) + 1, name, f"https://x.com/search?q={urllib.parse.quote(name)}"))
         if len(out) >= limit:
             break
+    if out:
+        return out, "trends24_html"
+    # third fallback: getdaytrends.com HTML
+    gd_html = http_text("https://getdaytrends.com/", {"Accept": "text/html"}, timeout)
+    out = _parse_getdaytrends(gd_html, limit)
     if not out:
-        raise FetchError("X trends unavailable from both FxTwitter and trends24.in")
-    return out, "trends24_html"
+        raise FetchError("X trends unavailable from FxTwitter, trends24.in and getdaytrends.com")
+    return out, "getdaytrends_html"
+
+
+def _parse_getdaytrends(html_text: str, limit: int) -> List[dict]:
+    rows = re.findall(
+        r'<th scope="row" class="pos">\s*\d+\s*</th>\s*<td class="main">'
+        r'<a href="/trend/[^"]+">(.*?)</a>(.*?)</td>',
+        html_text, re.IGNORECASE | re.DOTALL,
+    )
+    out = []
+    for raw_name, desc in rows:
+        name = clean(raw_name, 200)
+        if not name:
+            continue
+        count = None
+        m = re.search(r'([0-9][0-9.,]*\s*[KMB]?)\s*tweets', desc, re.IGNORECASE)
+        if m:
+            count = m.group(1).strip()
+        out.append(item(
+            len(out) + 1, name,
+            f"https://x.com/search?q={urllib.parse.quote(name)}",
+            heat=count, heat_label=f"{count} tweets" if count else None,
+        ))
+        if len(out) >= limit:
+            break
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -793,10 +835,45 @@ ADAPTERS: Dict[str, Callable[[int, str, float], Tuple[List[dict], str]]] = {
 # Public API
 # --------------------------------------------------------------------------- #
 
+def _cache_path(slug: str, limit: int, region: str) -> str:
+    return os.path.join(_CACHE_DIR, f"{slug}-{limit}-{(region or 'US').upper()}.json")
+
+
+def _read_cache(path: str) -> Optional[Dict[str, Any]]:
+    try:
+        if _CACHE_MINUTES <= 0 or not os.path.exists(path):
+            return None
+        age = time.time() - os.path.getmtime(path)
+        if age > _CACHE_MINUTES * 60:
+            return None
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and data.get("status") == "ok":
+            data["cached"] = True
+            return data
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _write_cache(path: str, data: Dict[str, Any]) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+    except OSError:
+        pass
+
+
 def fetch_hot(platform: str, *, limit: int = 10, region: str = "US", timeout: float = 15.0) -> Dict[str, Any]:
     slug = platform.strip().lower()
     if slug not in ADAPTERS:
         raise ValueError(f"Unknown platform '{platform}'. Choose one of: {', '.join(PLATFORM_ORDER)}")
+    limit = max(1, min(limit, 100))
+    cache_path = _cache_path(slug, limit, region)
+    cached = _read_cache(cache_path)
+    if cached:
+        return cached
     result: Dict[str, Any] = {
         "platform": slug,
         "name": PLATFORM_NAMES[slug],
@@ -809,7 +886,7 @@ def fetch_hot(platform: str, *, limit: int = 10, region: str = "US", timeout: fl
         "error": None,
     }
     try:
-        items, backend = ADAPTERS[slug](max(1, min(limit, 100)), region, timeout)
+        items, backend = ADAPTERS[slug](limit, region, timeout)
     except Exception as exc:  # noqa: BLE001 - report every failure as data
         result["status"] = "failed"
         result["error"] = str(exc)
@@ -817,6 +894,7 @@ def fetch_hot(platform: str, *, limit: int = 10, region: str = "US", timeout: fl
     result["items"] = items[:limit]
     result["count"] = len(result["items"])
     result["backend"] = backend
+    _write_cache(cache_path, result)
     return result
 
 
@@ -952,6 +1030,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--version", action="version", version=f"social-hot {__version__}")
     parser.add_argument("--proxy", default=os.environ.get("SOCIAL_HOT_PROXY") or None,
                         help="Explicit HTTP(S) proxy URL; by default env proxies are ignored")
+    parser.add_argument("--cache-minutes", type=int, default=0,
+                        help="Cache successful results in ~/.cache/social-hot for N minutes (0 = off)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_platforms = sub.add_parser("platforms", help="List supported platforms")
@@ -966,9 +1046,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_fetch.add_argument("--region", default="US", help="Region for tiktok/youtube/threads (default US)")
     p_fetch.add_argument("--timeout", type=float, default=15.0)
     p_fetch.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_fetch.add_argument("--platforms", default="",
+                         help="With 'all': comma-separated slugs to limit the set, e.g. bilibili,weibo")
+    p_fetch.add_argument("--proxy", default=argparse.SUPPRESS,
+                         help="Explicit HTTP(S) proxy URL (same as the global --proxy)")
+    p_fetch.add_argument("--cache-minutes", type=int, default=argparse.SUPPRESS,
+                         help="Cache successful results for N minutes (0 = off)")
 
     args = parser.parse_args(argv)
     set_proxy(args.proxy)
+    set_cache(args.cache_minutes)
 
     if args.cmd == "platforms":
         if args.format == "json":
@@ -995,7 +1082,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "fetch":
         target = args.platform.strip().lower()
         if target == "all":
-            data = fetch_all(limit=args.limit, region=args.region, timeout=args.timeout)
+            selected = None
+            if args.platforms:
+                selected = [x.strip().lower() for x in args.platforms.split(",") if x.strip()]
+                bad = [x for x in selected if x not in ADAPTERS]
+                if bad:
+                    print(f"Unknown platform(s): {', '.join(bad)}", file=sys.stderr)
+                    return 2
+            data = fetch_all(limit=args.limit, region=args.region, timeout=args.timeout,
+                             platforms=selected)
             if args.format == "json":
                 print(json.dumps(data, ensure_ascii=False, indent=2))
             else:

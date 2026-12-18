@@ -45,6 +45,8 @@ python3 -IB scripts/hot.py fetch all --limit 5 --format json > hot.json
 | `--region US` | 仅对 tiktok / youtube / threads 生效 |
 | `--timeout 15` | 单请求超时（秒） |
 | `--proxy URL` | 显式代理，如 `http://127.0.0.1:7890`；默认直连 |
+| `--cache-minutes N` | 成功结果缓存 N 分钟（`~/.cache/social-hot`），0 为关闭 |
+| `--platforms a,b,c` | 仅 `fetch all` 生效，限定抓取的平台子集 |
 | `--format` | `markdown`（默认）或 `json` |
 
 退出码：`0` 成功；`2` 该平台失败（或全部失败）。
@@ -60,7 +62,7 @@ python3 -IB scripts/hot.py fetch all --limit 5 --format json > hot.json
 | 小红书 | `xiaohongshu` | `rednote.com/en/trends` SSR 状态 | 无 | ✅ |
 | 快手 | `kuaishou` | GraphQL `visionHotRank` | 无 | ✅ |
 | 微信公众号 | `wechat` | `qnmlgb.tech` 精选文章 | 无 | ✅（非严格热榜） |
-| X | `x` | `api.fxtwitter.com/2/trends`（美国区） | 无 | ✅ |
+| X | `x` | FxTwitter → trends24.in → getdaytrends.com（美国区） | 无 | ✅（限流时自动回退） |
 | TikTok | `tiktok` | TikWM `/api/feed/list` | 无 | ⚠️ 易被 Cloudflare 403 |
 | YouTube | `youtube` | 官方 API v3 / trending 页 HTML | 可选 `YOUTUBE_API_KEY` | ⚠️ 需可访问 Google |
 | Reddit | `reddit` | 官方 OAuth / `r/all/hot.json` | 可选 `REDDIT_CLIENT_ID`、`REDDIT_CLIENT_SECRET` | ⚠️ 需可访问 Reddit |
@@ -120,16 +122,32 @@ export THREADS_ACCESS_TOKEN="..."
 
 1. **热度口径不统一**：抖音/快手为热度值，微博为热度，知乎为「万热度」，小红书为搜索人数，X/公众号无热度。**不可跨平台比较数值**。
 2. **置顶/推广位**：抖音、微博、快手榜单可能返回重复的 `platform_rank`（置顶条目热度为 0），`rank` 字段为顺序位次。
-3. **X 为美国区趋势**，非全球榜；FxTwitter 接口可能限流返回空数组（此时回退 trends24.in，该站也可能 403）；**微信公众号**为精选文章推荐流，不是严格热榜。
+3. **X 为美国区趋势**，非全球榜；FxTwitter 接口可能限流返回空数组，此时依次回退 trends24.in（常 403）与 getdaytrends.com；**微信公众号**为精选文章推荐流，不是严格热榜。
 4. **TikTok** 免费源 TikWM 可能被 Cloudflare 拦截（HTTP 403），需稍后重试或更换出口 IP。
 5. **YouTube / Reddit** 的公开兜底页在部分网络环境（如中国大陆直连）不可达，建议配置官方 Key 或使用 `--proxy`。
 6. **Threads** 无免费公开热榜，必须官方 Token，且仅支持 BR/JP/TW/US/VN。
 7. 热榜是实时快照，平台随时可能调整接口；适配器集中在 `scripts/hot.py` 的 `hot_*` 函数，便于单独修复。
 
+## English
+
+A zero-dependency Python CLI / Agent Skill that fetches public hot lists and trending
+topics from 12 platforms: Bilibili, Douyin, Weibo, Zhihu, Xiaohongshu, Kuaishou,
+WeChat Official Accounts, X, TikTok, YouTube, Reddit and Threads.
+
+```bash
+python3 -IB scripts/hot.py fetch all --limit 5 --format markdown
+python3 -IB scripts/hot.py fetch bilibili --limit 10 --format json
+```
+
+Output items include rank, title, url, author, heat, metrics, published_at and
+source backend. Official API credentials are optional for YouTube and Reddit, and
+required for Threads (see `doctor`). Use `--proxy` on networks that cannot reach
+some platforms directly.
+
 ## 测试
 
 ```bash
-python3 -IB tests/test_offline.py   # 10 项离线单测，不联网
+python3 -IB tests/test_offline.py   # 24 项离线单测，不联网（12 平台适配器均有 fixture 覆盖）
 ```
 
 ## 开源发布清单

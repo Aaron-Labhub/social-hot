@@ -34,6 +34,8 @@ python3 -IB scripts/hot.py fetch all --limit 5 --format json
 - `--region US`：仅对 `tiktok` / `youtube` / `threads` 生效，默认 `US`
 - `--timeout 15`：单请求超时秒数
 - `--proxy http://127.0.0.1:7890`：显式代理（默认忽略环境变量代理，直连）
+- `--cache-minutes N`：成功结果缓存 N 分钟（默认 0 关闭）
+- `--platforms a,b,c`：`fetch all` 时只抓指定平台
 - `--format markdown|json`
 
 ## 平台与路径
@@ -47,7 +49,7 @@ python3 -IB scripts/hot.py fetch all --limit 5 --format json
 | 小红书 | `xiaohongshu` | rednote trends SSR | 无 |
 | 快手 | `kuaishou` | GraphQL visionHotRank | 无 |
 | 微信公众号 | `wechat` | 精选文章列表（非严格热榜） | 无 |
-| X | `x` | FxTwitter trends（美国区） | 无 |
+| X | `x` | FxTwitter → trends24 → getdaytrends（美国区） | 无 |
 | TikTok | `tiktok` | TikWM feed/list | 无（可能 403） |
 | YouTube | `youtube` | 官方 API 优先，trending 页 HTML 兜底 | 可选 `YOUTUBE_API_KEY` |
 | Reddit | `reddit` | 官方 OAuth 优先，公开 hot.json 兜底 | 可选 `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` |
