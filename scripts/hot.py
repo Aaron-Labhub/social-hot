@@ -424,6 +424,8 @@ def hot_zhihu(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]
 
 
 def hot_xiaohongshu(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    # rednote SSR pages are large (~430 KB) and can be slow; keep a floor of 25s.
+    timeout = max(timeout, 25.0)
     html_text = http_text(
         "https://www.rednote.com/en/trends",
         {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
