@@ -518,9 +518,19 @@ def hot_wechat(limit: int, region: str, timeout: float) -> Tuple[List[dict], str
 
 
 def hot_x(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
-    payload = http_json("https://api.fxtwitter.com/2/trends", {"Accept": "application/json"}, timeout)
-    rows = payload.get("trends") or (payload.get("data") or {}).get("trends") or []
+    payload: Any = {}
     out = []
+    rows: Any = []
+    for attempt in range(2):
+        try:
+            payload = http_json("https://api.fxtwitter.com/2/trends", {"Accept": "application/json"}, timeout)
+        except FetchError:
+            payload = {}
+        rows = payload.get("trends") or (payload.get("data") or {}).get("trends") or []
+        if rows:
+            break
+        if attempt == 0:
+            time.sleep(1.2)
     if isinstance(rows, list):
         for idx, entry in enumerate(rows[:limit], 1):
             if not isinstance(entry, dict):
