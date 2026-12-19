@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 (2026-12-19)
+
+- Structured error codes: failed results now carry `error_code` (`http_403`, `http_429`, `network_error`, `timeout`, `non_json`, `parse_error`, `empty_result`, `api_error`, `auth_error`, `missing_token`, `sources_exhausted`, `unexpected_error`)
+- Added `doctor --live [--platform slug,slug|all] [--timeout N]`: concurrent real 1-item probes with latency, backend and error codes (cache bypassed)
+- Proxy routing rules: `--proxy` accepts a URL or comma-separated `scope=URL` rules with scopes `all`, `intl` (x/tiktok/youtube/reddit/threads), `cn`, or a platform slug; `direct` forces direct; most specific scope wins
+- HTTP retries: 429 now retried once and honours `Retry-After` (capped at 8s); 5xx retried once; backoff adds jitter; 403 not retried
+- Clustering recall: shared `#topic#` hashtags match; a 2-char CJK topic word joins longer titles containing it (e.g. 考研 → 2027考研开考); a platform may contribute several members to one cluster (tags line still shows best rank per platform)
+- Snapshots: `fetch --save-dir DIR --keep N` prunes to newest N per platform; new `prune --dir DIR --keep N` command; `diff --compare-to first` compares earliest vs latest snapshot
+- Packaging: added `pyproject.toml` and `social-hot` console entry point (`pip install .`, `pipx`, `uv tool`); README links updated to `Axel-Labhub/social-hot`
+- Fixed: `doctor --live --platform` accepts comma-separated slugs
+- Tests: 68 offline tests (error codes/retries, proxy rules, clustering recall, doctor live, snapshot governance, packaging)
+- Docs: README / SKILL.md updated
+
 ## 0.3.0 (2026-12-19)
 
 - `fetch all`: added cross-platform topic clustering (`cross_platform` in JSON, "跨平台热议话题" section in Markdown); `--no-cluster` to opt out

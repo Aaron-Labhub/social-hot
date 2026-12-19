@@ -14,33 +14,51 @@
 - **并发抓取**：`fetch all` 并发请求 12 个平台，单个平台失败不影响整体
 - **两级数据源**：8 个平台免凭据直连；YouTube / Reddit 支持官方 API + 公开页兜底；Threads 走官方 API
 - **结构化输出**：Markdown 表格 + 每条链接；JSON 便于二次处理与入库
-- **跨平台话题聚类**：`fetch all` 自动把同一话题在多平台同时上榜的条目归为一组（保守启发式，零依赖）
-- **快照与变化对比**：`--save-dir` 保存每次抓取，`diff` 对比最近两次快照，列出新上榜 / 掉榜 / 排名变化
-- **可控网络**：默认直连（忽略环境变量代理），可用 `--proxy` 显式指定
-- **可诊断**：`doctor` 查看凭据与路由就绪状态；失败平台带明确原因
+- **结构化错误码**：失败结果带 `error_code`（`http_403` / `http_429` / `network_error` / `timeout` / `missing_token` / `parse_error` 等），便于区分网络问题与接口改版
+- **跨平台话题聚类**：`fetch all` 自动把同一话题在多平台同时上榜的条目归为一组（支持 `#话题#` 标签、短词合并、同平台多条）
+- **快照与变化对比**：`--save-dir` 保存每次抓取，`--keep N` 自动保留最新 N 份；`diff` 对比相邻两次或首次→最新，列出新上榜 / 掉榜 / 排名变化
+- **可控网络**：默认直连（忽略环境变量代理）；`--proxy` 支持单 URL 或按平台分流规则（如 `intl=代理,cn=direct`）；429 尊重 `Retry-After` 退避
+- **可诊断**：`doctor` 查看凭据与路由就绪状态，`doctor --live` 逐平台真实探测并给出耗时与错误码
 
 ## 安装
 
 ```bash
-git clone https://github.com/<your-name>/social-hot.git
+git clone https://github.com/Axel-Labhub/social-hot.git
 cd social-hot
 python3 -IB scripts/hot.py platforms
 ```
 
-作为 Agent Skill 使用：把整个 `social-hot/` 目录放进 skills 目录（如 `~/.workbuddy-ai/skills/` 或项目的 `.workbuddy-ai/skills/`），新开对话即可被识别。也可通过 `npx skills add <your-name>/social-hot` 分发（仓库根目录含 `SKILL.md`）。
+也可以作为命令行工具安装（任选其一，零运行时依赖）：
+
+```bash
+pipx install git+https://github.com/Axel-Labhub/social-hot.git
+# 或
+uv tool install git+https://github.com/Axel-Labhub/social-hot.git
+# 或本地构建
+pip install .
+social-hot fetch all --limit 5
+```
+
+作为 Agent Skill 使用：把整个 `social-hot/` 目录放进 skills 目录（如 `~/.workbuddy-ai/skills/` 或项目的 `.workbuddy-ai/skills/`），新开对话即可被识别。也可通过 `npx skills add Axel-Labhub/social-hot` 分发（仓库根目录含 `SKILL.md`）。
 
 ## 用法
 
 ```bash
 python3 -IB scripts/hot.py platforms            # 查看支持平台
 python3 -IB scripts/hot.py doctor               # 检查凭据与路由
+python3 -IB scripts/hot.py doctor --live        # 真实探测 12 平台（并发、绕过缓存、带耗时）
 python3 -IB scripts/hot.py fetch bilibili --limit 10
 python3 -IB scripts/hot.py fetch all --limit 5 --format markdown
 python3 -IB scripts/hot.py fetch all --limit 5 --format json > hot.json
 
-# 保存快照，随后对比最近两次快照的变化
-python3 -IB scripts/hot.py fetch all --limit 10 --save-dir snapshots
+# 国内直连、海外平台走代理（规则：all / intl / cn / 平台 slug）
+python3 -IB scripts/hot.py fetch all --limit 5 --proxy "intl=http://127.0.0.1:7890,cn=direct"
+
+# 保存快照并只保留每个平台最新 10 份，随后对比
+python3 -IB scripts/hot.py fetch all --limit 10 --save-dir snapshots --keep 10
 python3 -IB scripts/hot.py diff --dir snapshots --platform all --format markdown
+python3 -IB scripts/hot.py diff --dir snapshots --compare-to first   # 首次快照 → 最新
+python3 -IB scripts/hot.py prune --dir snapshots --keep 10           # 单独清理旧快照
 ```
 
 参数：
@@ -49,12 +67,13 @@ python3 -IB scripts/hot.py diff --dir snapshots --platform all --format markdown
 |---|---|
 | `--limit N` | 每平台条数，默认 10，上限 100 |
 | `--region US` | 仅对 tiktok / youtube / threads 生效 |
-| `--timeout 15` | 单请求超时（秒） |
-| `--proxy URL` | 显式代理，如 `http://127.0.0.1:7890`；默认直连 |
+| `--timeout 15` | 单请求超时（秒）；小红书适配器有 25s 下限 |
+| `--proxy RULES` | 单 URL 应用于全部平台；或逗号分隔 `scope=URL` 规则，scope 为 `all` / `intl`（X、TikTok、YouTube、Reddit、Threads）/ `cn`（其余）/ 平台 slug，`direct` 表示强制直连。优先级：平台 > 分组 > all > 直连。默认直连并忽略环境代理；也可用环境变量 `SOCIAL_HOT_PROXY` |
 | `--cache-minutes N` | 成功结果缓存 N 分钟（`~/.cache/social-hot`），0 为关闭 |
 | `--platforms a,b,c` | 仅 `fetch all` 生效，限定抓取的平台子集 |
 | `--no-cluster` | 仅 `fetch all` 生效，关闭跨平台话题聚类（JSON 中 `cross_platform` 为 `null`） |
 | `--save-dir DIR` | `fetch` 生效：把成功结果按 `<DIR>/<platform>/<时间戳>.json` 存为快照 |
+| `--keep N` | 配合 `--save-dir`：每个平台只保留最新 N 份快照（0 = 全部保留，默认 0） |
 | `--format` | `markdown`（默认）或 `json` |
 
 `diff` 子命令参数：
@@ -63,13 +82,18 @@ python3 -IB scripts/hot.py diff --dir snapshots --platform all --format markdown
 |---|---|
 | `--dir DIR` | 必填，`--save-dir` 写入的快照目录 |
 | `--platform SLUG` | 平台 slug 或 `all`（默认 `all`） |
+| `--compare-to prev\|first` | `prev`（默认）对比最近两份快照；`first` 对比最早与最新快照 |
 | `--format` | `markdown`（默认）或 `json` |
 
-退出码：`0` 成功（`diff` 为至少一个平台有基线或对比结果）；`2` 该平台失败 / 全部失败 / `diff` 目录无任何快照。
+`prune` 子命令：`--dir DIR --keep N [--format json]`，只删除符合时间戳命名规则的快照文件，保留每个平台最新 N 份。
+
+`doctor --live` 参数：`--platform slug[,slug...]|all`（默认 `all`）、`--timeout 10`、`--format markdown|json`。
+
+退出码：`0` 成功（`diff` 为至少一个平台有基线或对比结果，`doctor --live` 为至少一个平台探测成功）；`2` 该平台失败 / 全部失败 / `diff` 目录无任何快照 / 非法代理规则。
 
 ## 平台与数据源
 
-| 平台 | slug | 数据源 | 凭据 | 实测（2026-12-18） |
+| 平台 | slug | 数据源 | 凭据 | 实测（2026-12-19） |
 |---|---|---|---|---|
 | B站 | `bilibili` | `api.bilibili.com` 热门 API | 无 | ✅ |
 | 抖音 | `douyin` | 抖音 web 热榜 API | 无 | ✅ |
@@ -84,7 +108,7 @@ python3 -IB scripts/hot.py diff --dir snapshots --platform all --format markdown
 | Reddit | `reddit` | 官方 OAuth / `r/all/hot.json` | 可选 `REDDIT_CLIENT_ID`、`REDDIT_CLIENT_SECRET` | ⚠️ 需可访问 Reddit |
 | Threads | `threads` | `graph.threads.com/v1.0/trending_topics` | 必需 `THREADS_ACCESS_TOKEN` | ⚠️ 仅 BR/JP/TW/US/VN |
 
-> 「实测」列为本次开发环境（中国大陆网络、无任何 API Key）下的结果：8/12 成功；其余 4 个的失败来自网络不可达、源站 403 或缺少凭据，代码路径均已实现。
+> 「实测」列为开发环境（中国大陆网络、无任何 API Key）下 `doctor --live` 的结果：8/12 成功；其余 4 个的失败来自网络不可达（`network_error`）、源站 403（`http_403`）或缺少凭据（`missing_token`），代码路径均已实现。
 
 ## 配置官方凭据（可选）
 
@@ -95,7 +119,7 @@ export YOUTUBE_API_KEY="..."
 # Reddit（reddit.com/prefs/apps 创建 script 类型应用）
 export REDDIT_CLIENT_ID="..."
 export REDDIT_CLIENT_SECRET="..."
-export REDDIT_USER_AGENT="social-hot/0.1 by u/<you>"
+export REDDIT_USER_AGENT="social-hot/0.4 by u/<your-reddit-username>"
 
 # Threads（Meta 开发者应用，需 trending_topics 权限）
 export THREADS_ACCESS_TOKEN="..."
@@ -128,9 +152,26 @@ export THREADS_ACCESS_TOKEN="..."
       "platform_rank": 1
     }
   ],
-  "error": null
+  "error": null,
+  "error_code": null
 }
 ```
+
+失败时 `status` 为 `failed`，`error` 为可读原因，`error_code` 为稳定的机器可读错误码：
+
+| error_code | 含义 |
+|---|---|
+| `http_403` / `http_404` / `http_429` / `http_5xx` | 源站返回对应 HTTP 状态 |
+| `network_error` | DNS、连接重置、TLS 等网络错误（已重试后仍失败） |
+| `timeout` | 请求超时 |
+| `non_json` | 期望 JSON 但响应不是合法 JSON |
+| `parse_error` | 页面/响应结构变化导致解析不出条目 |
+| `empty_result` | 响应正常但没有条目 |
+| `api_error` | 接口返回业务错误码 |
+| `auth_error` | OAuth 换取 token 失败 |
+| `missing_token` | 缺少必需的凭据（如 Threads） |
+| `sources_exhausted` | 多级回退源全部失败（如 X） |
+| `unexpected_error` | 适配器抛出未分类异常 |
 
 `fetch all` 输出 `{generated_at, limit, summary:{total, ok, failed}, platforms:[...], cross_platform:[...]}`。
 
@@ -152,7 +193,7 @@ export THREADS_ACCESS_TOKEN="..."
 ]
 ```
 
-`diff` 输出 `{generated_at, dir, platforms:[...]}`，每个平台：
+`diff` 输出 `{generated_at, dir, compare_to, platforms:[...]}`，每个平台：
 
 ```json
 {
@@ -167,6 +208,8 @@ export THREADS_ACCESS_TOKEN="..."
 
 `status` 取值：`ok`（有对比）、`baseline`（仅 1 份快照）、`no_snapshot`（无快照）、`error`（快照不可读）。`delta` 为正表示排名上升。
 
+`doctor --live` 输出 `{version, generated_at, timeout, proxy_rules, summary:{total, ok, failed}, platforms:[...]}`，每个平台含 `ready`、`mode`、`status`、`latency_ms`、`count`、`backend`、`error_code`、`error`。
+
 ## 已知限制
 
 1. **热度口径不统一**：抖音/快手为热度值，微博为热度，知乎为「万热度」，小红书为搜索人数，X/公众号无热度。**不可跨平台比较数值**。
@@ -176,8 +219,9 @@ export THREADS_ACCESS_TOKEN="..."
 5. **YouTube / Reddit** 的公开兜底页在部分网络环境（如中国大陆直连）不可达，建议配置官方 Key 或使用 `--proxy`。
 6. **Threads** 无免费公开热榜，必须官方 Token，且仅支持 BR/JP/TW/US/VN。
 7. 热榜是实时快照，平台随时可能调整接口；适配器集中在 `scripts/hot.py` 的 `hot_*` 函数，便于单独修复。
-8. **跨平台聚类是保守启发式**：中文按二元组、英文按单词做词元，标题共享 ≥2 个词元且包含度 ≥0.5 才归组（或共享一个 ≥5 字符的英文强词元且包含度 ≥0.6）。只输出 ≥2 个平台的组，每组每个平台只保留排名最高的 1 条；短词（如仅「考研」二字）不会与其他标题合并。结果用于辅助判断，结论前请人工核对原文。
-9. **快照只保存成功结果**：`--save-dir` 不写入失败平台；`diff` 对比每个平台最近两份快照，按标题归一化（忽略大小写、标点、`#`）匹配条目。
+8. **跨平台聚类是启发式**：中文按二元组、英文按单词做词元；以下任一条件归组：共享任一 `#话题#` 标签；共享 ≥2 个词元且包含度 ≥0.5；共享 1 个 ≥5 字符英文强词元且包含度 ≥0.6；或一方仅由该 2 字中文词构成（如「考研」并入「2027考研开考」）。只输出 ≥2 个平台的组；每组可含同平台多条（按平台顺序与排名排序），`platform_count` 按去重平台数计算。短词规则可能带来少量误合并，结论前请人工核对原文。
+9. **快照只保存成功结果**：`--save-dir` 不写入失败平台；`diff` 按标题归一化（忽略大小写、标点、`#`）匹配条目；`--keep N` / `prune` 只删除符合 `YYYYMMDDTHHMMSSffffff.json` 命名规则的文件，不会动目录内其他文件。
+10. **代理与重试**：默认忽略环境变量代理直连；按平台分流规则只对显式配置的 scope 生效。429 与 5xx 会重试一次并尊重 `Retry-After`（上限 8 秒）；403 不重试。小红书 SSR 页较慢，适配器超时下限为 25 秒，最坏情况下 `fetch all` 会等待较久。
 
 ## English
 
@@ -191,16 +235,19 @@ python3 -IB scripts/hot.py fetch bilibili --limit 10 --format json
 ```
 
 Output items include rank, title, url, author, heat, metrics, published_at and
-source backend. `fetch all` also returns `cross_platform` clusters (topics trending
-on two or more platforms). Use `fetch --save-dir DIR` plus `diff --dir DIR` to track
-new, dropped and moved entries between the latest two snapshots. Official API
-credentials are optional for YouTube and Reddit, and required for Threads (see
-`doctor`). Use `--proxy` on networks that cannot reach some platforms directly.
+source backend; failed platforms carry a stable `error_code`. `fetch all` also
+returns `cross_platform` clusters (topics trending on two or more platforms,
+hashtag-aware). Use `fetch --save-dir DIR [--keep N]` plus `diff --dir DIR
+[--compare-to first]` to track new, dropped and moved entries; `prune --dir DIR
+--keep N` trims old snapshots. `doctor --live` probes every platform with latency
+and error codes. `--proxy` accepts a URL or scope rules such as
+`intl=http://127.0.0.1:7890,cn=direct`. Official API credentials are optional for
+YouTube and Reddit, and required for Threads (see `doctor`).
 
 ## 测试
 
 ```bash
-python3 -IB tests/test_offline.py   # 41 项离线单测，不联网（12 平台适配器 + 聚类 + 快照 diff + CLI）
+python3 -IB tests/test_offline.py   # 68 项离线单测，不联网（适配器 + 错误码/重试 + 代理规则 + 聚类 + 快照 diff/清理 + CLI + 打包）
 ```
 
 ## 开源发布清单
@@ -208,9 +255,10 @@ python3 -IB tests/test_offline.py   # 41 项离线单测，不联网（12 平台
 - [x] `LICENSE`（MIT）
 - [x] `README.md` / `SKILL.md`
 - [x] `.gitignore`
-- [ ] 修改 `README.md` 与 `LICENSE` 中的 `<your-name>`
-- [ ] `git init && git add . && git commit -m "feat: social-hot v0.1.0"`
-- [ ] 在 GitHub 新建仓库后 `git remote add origin ... && git push -u origin main`
+- [x] 修改 `README.md` 与 `LICENSE` 中的 `<your-name>`（已替换为 `Axel-Labhub`）
+- [x] `git init && git add . && git commit`（v0.1.0 → v0.4.0，含 tag）
+- [x] `pyproject.toml` + `social-hot` 命令入口（`pip install .` 可用）
+- [ ] 在 GitHub 新建仓库后 `git remote add origin ... && git push -u origin main --tags`
 
 ## License
 

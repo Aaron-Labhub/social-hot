@@ -2,6 +2,7 @@
 """Offline tests for social-hot (no network calls)."""
 
 import contextlib
+import email.message
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import urllib.error
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -492,6 +494,318 @@ class CliTests(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             rc = hot.main(["diff", "--dir", tmp, "--platform", "bilibili"])
         self.assertEqual(rc, 2)
+
+
+class HttpErrorCodeTests(unittest.TestCase):
+    def _http_error(self, code, retry_after=None):
+        headers = email.message.Message()
+        if retry_after is not None:
+            headers["Retry-After"] = retry_after
+        return urllib.error.HTTPError("https://example.com", code, "err", headers, None)
+
+    def test_fetch_error_default_code(self):
+        self.assertEqual(hot.FetchError("boom").code, "fetch_error")
+        self.assertEqual(hot.FetchError("boom", code="http_403").code, "http_403")
+
+    def test_429_honours_retry_after(self):
+        from unittest.mock import patch
+        calls = []
+
+        def fake(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise self._http_error(429, "2")
+            return 200, b"ok", {}
+
+        with patch.object(hot, "_request_once", side_effect=fake), \
+             patch.object(hot.time, "sleep") as sleep:
+            status, body, _ = hot.http_request("GET", "https://example.com")
+        self.assertEqual((status, body), (200, b"ok"))
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once_with(2.0)
+
+    def test_429_gives_up_with_code(self):
+        from unittest.mock import patch
+        with patch.object(hot, "_request_once", side_effect=self._http_error(429, "0")), \
+             patch.object(hot.time, "sleep"):
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.http_request("GET", "https://example.com", retries=1)
+        self.assertEqual(ctx.exception.code, "http_429")
+
+    def test_403_is_not_retried(self):
+        from unittest.mock import patch
+        calls = []
+
+        def fake(*args, **kwargs):
+            calls.append(1)
+            raise self._http_error(403)
+
+        with patch.object(hot, "_request_once", side_effect=fake), \
+             patch.object(hot.time, "sleep") as sleep:
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.http_request("GET", "https://example.com")
+        self.assertEqual(ctx.exception.code, "http_403")
+        self.assertEqual(len(calls), 1)
+        sleep.assert_not_called()
+
+    def test_500_retries_then_fails(self):
+        from unittest.mock import patch
+        calls = []
+
+        def fake(*args, **kwargs):
+            calls.append(1)
+            raise self._http_error(500)
+
+        with patch.object(hot, "_request_once", side_effect=fake), \
+             patch.object(hot.time, "sleep"):
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.http_request("GET", "https://example.com", retries=1)
+        self.assertEqual(ctx.exception.code, "http_500")
+        self.assertEqual(len(calls), 2)
+
+    def test_network_error_code(self):
+        from unittest.mock import patch
+        with patch.object(hot, "_request_once", side_effect=urllib.error.URLError("reset")), \
+             patch.object(hot.time, "sleep"):
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.http_request("GET", "https://example.com", retries=0)
+        self.assertEqual(ctx.exception.code, "network_error")
+
+    def test_timeout_error_code(self):
+        from unittest.mock import patch
+        with patch.object(hot, "_request_once", side_effect=TimeoutError("timed out")), \
+             patch.object(hot.time, "sleep"):
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.http_request("GET", "https://example.com", retries=0)
+        self.assertEqual(ctx.exception.code, "timeout")
+
+    def test_non_json_code(self):
+        from unittest.mock import patch
+        with patch.object(hot, "_request_once", return_value=(200, b"<html>", {})):
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.http_json("https://example.com")
+        self.assertEqual(ctx.exception.code, "non_json")
+
+    def test_fetch_hot_records_error_code(self):
+        from unittest.mock import patch
+
+        def boom(limit, region, timeout):
+            raise hot.FetchError("denied", code="http_403")
+
+        with patch.dict(hot.ADAPTERS, {"bilibili": boom}):
+            res = hot.fetch_hot("bilibili")
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["error_code"], "http_403")
+
+        def crash(limit, region, timeout):
+            raise ValueError("bad shape")
+
+        with patch.dict(hot.ADAPTERS, {"bilibili": crash}):
+            res = hot.fetch_hot("bilibili")
+        self.assertEqual(res["error_code"], "unexpected_error")
+
+
+class ProxyRuleTests(unittest.TestCase):
+    def tearDown(self):
+        hot.set_proxy(None)
+
+    def test_single_url_applies_to_all(self):
+        hot.set_proxy("http://127.0.0.1:7890")
+        self.assertEqual(hot.proxy_for("bilibili"), "http://127.0.0.1:7890")
+        self.assertEqual(hot.proxy_for("youtube"), "http://127.0.0.1:7890")
+
+    def test_intl_and_cn_split(self):
+        hot.set_proxy("intl=http://127.0.0.1:7890,cn=direct")
+        self.assertEqual(hot.proxy_for("youtube"), "http://127.0.0.1:7890")
+        self.assertEqual(hot.proxy_for("x"), "http://127.0.0.1:7890")
+        self.assertIsNone(hot.proxy_for("bilibili"))
+        self.assertIsNone(hot.proxy_for("weibo"))
+
+    def test_all_plus_cn_direct(self):
+        hot.set_proxy("all=http://p:1,cn=direct")
+        self.assertIsNone(hot.proxy_for("bilibili"))
+        self.assertEqual(hot.proxy_for("reddit"), "http://p:1")
+
+    def test_platform_rule_beats_group(self):
+        hot.set_proxy("youtube=http://y:1,intl=http://i:1")
+        self.assertEqual(hot.proxy_for("youtube"), "http://y:1")
+        self.assertEqual(hot.proxy_for("reddit"), "http://i:1")
+        self.assertIsNone(hot.proxy_for("zhihu"))
+
+    def test_invalid_scope_rejected(self):
+        with self.assertRaises(ValueError):
+            hot.set_proxy("bogus=http://x:1")
+        with self.assertRaises(ValueError):
+            hot.set_proxy("intl=")
+
+    def test_url_with_query_is_single_rule(self):
+        hot.set_proxy("http://p:8080/?a=b")
+        self.assertEqual(hot.proxy_for("bilibili"), "http://p:8080/?a=b")
+
+    def test_clear_proxy(self):
+        hot.set_proxy("intl=http://i:1")
+        hot.set_proxy(None)
+        self.assertIsNone(hot.proxy_for("youtube"))
+
+
+class ClusteringRecallTests(unittest.TestCase):
+    def test_hashtag_tokens(self):
+        tokens = hot.topic_tokens("#尊界V800# 调查结果公布")
+        self.assertIn("#尊界v800", tokens)
+
+    def test_shared_hashtag_is_strong_match(self):
+        a = hot.topic_tokens("#尊界V800# 调查结果公布")
+        b = hot.topic_tokens("#尊界V800# 召回公告")
+        self.assertTrue(hot.is_similar_topics(a, b))
+
+    def test_short_cjk_word_joins_longer_topic(self):
+        self.assertTrue(hot.is_similar_topics(
+            hot.topic_tokens("考研"), hot.topic_tokens("2027考研开考")))
+        self.assertFalse(hot.is_similar_topics(
+            hot.topic_tokens("考研"), hot.topic_tokens("高考分数线公布")))
+
+    def test_same_platform_multiple_members(self):
+        results = [
+            {"platform": "bilibili", "name": "B站", "status": "ok", "items": [
+                {"rank": 2, "title": "iPhone 18 苹果新机上手评测", "url": "u1", "heat_label": None},
+            ]},
+            {"platform": "weibo", "name": "微博", "status": "ok", "items": [
+                {"rank": 1, "title": "苹果 iPhone 18 新机发布", "url": "u2", "heat_label": "热度 1"},
+                {"rank": 4, "title": "苹果 iPhone 18 新机开售", "url": "u3", "heat_label": "热度 2"},
+            ]},
+        ]
+        clusters = hot.cluster_topics(results)
+        self.assertEqual(len(clusters), 1)
+        cluster = clusters[0]
+        self.assertEqual(cluster["platform_count"], 2)
+        self.assertEqual(cluster["platforms"], ["bilibili", "weibo"])
+        self.assertEqual(len(cluster["members"]), 3)
+        self.assertEqual([m["url"] for m in cluster["members"]], ["u1", "u2", "u3"])
+
+    def test_render_tags_dedupe_platforms(self):
+        data = {
+            "generated_at": "t", "limit": 5,
+            "summary": {"total": 2, "ok": 2, "failed": 0},
+            "platforms": [
+                {"platform": "bilibili", "name": "B站", "status": "ok", "count": 1, "backend": "m",
+                 "retrieved_at": "t", "items": [hot.item(2, "iPhone 18 苹果新机上手评测", "https://b/1")]},
+                {"platform": "weibo", "name": "微博", "status": "ok", "count": 2, "backend": "m",
+                 "retrieved_at": "t", "items": [
+                     hot.item(1, "苹果 iPhone 18 新机发布", "https://w/1"),
+                     hot.item(4, "苹果 iPhone 18 新机开售", "https://w/2"),
+                 ]},
+            ],
+        }
+        data["cross_platform"] = hot.cluster_topics(data["platforms"])
+        md = hot.render_all_md(data)
+        tag_lines = [ln for ln in md.splitlines() if "平台：" in ln and "跨平台" not in ln]
+        self.assertEqual(len(tag_lines), 1)
+        self.assertIn("2 平台：B站 #2、微博 #1", tag_lines[0])
+        self.assertNotIn("微博 #4", tag_lines[0])
+        self.assertIn("   - 微博 #4：苹果 iPhone 18 新机开售", md)
+
+
+class DoctorLiveTests(unittest.TestCase):
+    def test_doctor_live_mixed(self):
+        from unittest.mock import patch
+        original = dict(hot.ADAPTERS)
+
+        def ok(limit, region, timeout):
+            return [hot.item(1, "topic", "https://example.com", heat=10)], "mock_ok"
+
+        def boom(limit, region, timeout):
+            raise hot.FetchError("no token", code="missing_token")
+
+        try:
+            hot.ADAPTERS.clear()
+            hot.ADAPTERS["bilibili"] = ok
+            hot.ADAPTERS["threads"] = boom
+            with patch.object(hot, "doctor_payload", return_value={"platforms": [
+                {"platform": "bilibili", "ready": True, "mode": "free"},
+                {"platform": "threads", "ready": False, "mode": "set THREADS_ACCESS_TOKEN"},
+            ]}):
+                data = hot.doctor_live(timeout=1, platforms=["bilibili", "threads"])
+            self.assertEqual(data["summary"], {"total": 2, "ok": 1, "failed": 1})
+            rows = {r["platform"]: r for r in data["platforms"]}
+            self.assertEqual(rows["bilibili"]["status"], "ok")
+            self.assertEqual(rows["bilibili"]["backend"], "mock_ok")
+            self.assertIsInstance(rows["bilibili"]["latency_ms"], int)
+            self.assertEqual(rows["threads"]["error_code"], "missing_token")
+            md = hot.render_doctor_live_md(data)
+            self.assertIn("成功 1/2", md)
+            self.assertIn("missing_token", md)
+        finally:
+            hot.ADAPTERS.clear()
+            hot.ADAPTERS.update(original)
+
+
+class SnapshotGovernanceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-gov-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _result(self, items, platform="bilibili", name="B站"):
+        return {"platform": platform, "name": name, "status": "ok", "backend": "mock",
+                "retrieved_at": "t", "region": None, "count": len(items), "items": items, "error": None}
+
+    def test_prune_keeps_newest_and_ignores_stray_files(self):
+        folder = os.path.join(self.tmp, "bilibili")
+        for i in range(3):
+            hot.save_snapshot(self.tmp, self._result([hot.item(1, f"t{i}", f"https://e/{i}")]))
+        with open(os.path.join(folder, "notes.txt"), "w", encoding="utf-8") as fh:
+            fh.write("keep me")
+        files_before = sorted(os.listdir(folder))
+        stamp_files = [f for f in files_before if f.endswith(".json")]
+        self.assertEqual(len(stamp_files), 3)
+        result = hot.prune_snapshots(self.tmp, 2)
+        self.assertEqual(result["removed_count"], 1)
+        self.assertEqual(result["removed"], [f"bilibili/{stamp_files[0]}"])
+        remaining = sorted(f for f in os.listdir(folder) if f.endswith(".json"))
+        self.assertEqual(remaining, stamp_files[1:])
+        self.assertTrue(os.path.exists(os.path.join(folder, "notes.txt")))
+        self.assertEqual(result["remaining"], {"bilibili": 2})
+
+    def test_diff_compare_to_first(self):
+        hot.save_snapshot(self.tmp, self._result([hot.item(1, "话题A", "https://e/a")]))
+        hot.save_snapshot(self.tmp, self._result([hot.item(1, "话题B", "https://e/b")]))
+        hot.save_snapshot(self.tmp, self._result([hot.item(1, "话题A", "https://e/a")]))
+        prev = hot.diff_platform(self.tmp, "bilibili", compare_to="prev")
+        self.assertEqual([x["title"] for x in prev["new"]], ["话题A"])
+        self.assertEqual([x["title"] for x in prev["dropped"]], ["话题B"])
+        first = hot.diff_platform(self.tmp, "bilibili", compare_to="first")
+        self.assertEqual((first["new"], first["dropped"], first["moved"]), ([], [], []))
+        data = hot.diff_snapshots(self.tmp, ["bilibili"], compare_to="first")
+        self.assertEqual(data["compare_to"], "first")
+        self.assertIn("首次快照 → 最新快照", hot.render_diff_md(data))
+
+    def test_prune_cli_json(self):
+        for i in range(2):
+            hot.save_snapshot(self.tmp, self._result([hot.item(1, f"t{i}", f"https://e/{i}")]))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["prune", "--dir", self.tmp, "--keep", "1", "--format", "json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["removed_count"], 1)
+
+
+class PackagingTests(unittest.TestCase):
+    def test_pyproject_version_matches(self):
+        try:
+            import tomllib
+        except ImportError:
+            self.skipTest("tomllib requires Python 3.11+")
+        with open(os.path.join(ROOT, "pyproject.toml"), "rb") as fh:
+            meta = tomllib.load(fh)
+        self.assertEqual(meta["project"]["version"], hot.__version__)
+        self.assertEqual(meta["project"]["scripts"]["social-hot"], "hot:main")
+
+    def test_invalid_proxy_cli(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = hot.main(["--proxy", "bogus=http://x:1", "platforms"])
+        self.assertEqual(rc, 2)
+        self.assertIn("Invalid --proxy", err.getvalue())
 
 
 if __name__ == "__main__":
