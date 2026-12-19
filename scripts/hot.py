@@ -12,6 +12,8 @@ Usage
   python3 -IB scripts/hot.py doctor
   python3 -IB scripts/hot.py fetch bilibili --limit 10
   python3 -IB scripts/hot.py fetch all --limit 5 --format json
+  python3 -IB scripts/hot.py fetch all --save-dir snapshots
+  python3 -IB scripts/hot.py diff --dir snapshots
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import re
 import ssl
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,7 +37,7 @@ import zlib
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -537,6 +540,8 @@ def hot_x(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
             payload = http_json("https://api.fxtwitter.com/2/trends", {"Accept": "application/json"}, timeout)
         except FetchError:
             payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
         rows = payload.get("trends") or (payload.get("data") or {}).get("trends") or []
         if rows:
             break
@@ -834,6 +839,285 @@ ADAPTERS: Dict[str, Callable[[int, str, float], Tuple[List[dict], str]]] = {
 
 
 # --------------------------------------------------------------------------- #
+# Cross-platform topic clustering (heuristic, stdlib only)
+# --------------------------------------------------------------------------- #
+
+_CN_STOP_BIGRAMS = {
+    "什么", "怎么", "如何", "一个", "我们", "他们", "你们", "这个", "那个", "可以",
+    "已经", "正在", "还是", "或者", "以及", "因为", "所以", "但是", "如果", "自己",
+    "没有", "不是", "就是", "这样", "那样", "真的", "竟然", "居然", "到底", "视频",
+    "热搜", "热门", "话题", "网友", "回应", "发布", "官方", "最新", "今天", "今日",
+    "刚刚", "突发", "曝光", "揭秘", "盘点", "推荐", "评论", "现场", "直播", "合集",
+    "教程", "完整版", "高清", "中文", "字幕", "全网", "持续", "关注", "为什么",
+}
+
+_EN_STOPWORDS = {
+    "the", "a", "an", "of", "to", "in", "on", "for", "and", "or", "is", "are", "was",
+    "were", "be", "been", "being", "it", "its", "this", "that", "these", "those",
+    "with", "from", "at", "by", "as", "into", "about", "after", "before", "over",
+    "under", "how", "why", "what", "when", "where", "who", "which", "will", "would",
+    "can", "could", "should", "you", "your", "we", "our", "they", "their", "he",
+    "she", "his", "her", "my", "me", "i", "not", "no", "but", "if", "then", "than",
+    "so", "up", "out", "off", "just", "now", "new", "more", "most", "all", "any",
+    "news", "video", "videos", "live", "watch", "official", "update", "updates",
+    "breaking", "trailer", "full", "episode", "part", "day", "today", "week",
+    "world", "vs", "top", "best", "first", "last", "get", "got", "has", "have",
+    "had", "do", "does", "did", "one", "two", "us", "uk",
+}
+
+
+def normalize_title(title: Any) -> str:
+    """Lower-case, NFKC-normalize and strip hashtag markers for comparison."""
+    text = unicodedata.normalize("NFKC", str(title or "")).lower()
+    text = re.sub(r"#([^#]+)#", r" \1 ", text)
+    return text.replace("#", " ")
+
+
+def topic_tokens(title: Any) -> set:
+    """Token set for similarity: ASCII words + CJK character bigrams."""
+    text = normalize_title(title)
+    tokens = set()
+    for word in re.findall(r"[a-z0-9]+", text):
+        if len(word) >= 2 and word not in _EN_STOPWORDS:
+            tokens.add(word)
+    for run in re.findall(r"[\u4e00-\u9fff]+", text):
+        for i in range(len(run) - 1):
+            bg = run[i:i + 2]
+            if bg not in _CN_STOP_BIGRAMS:
+                tokens.add(bg)
+    return tokens
+
+
+def is_similar_topics(a: set, b: set) -> bool:
+    """Conservative similarity test between two token sets.
+
+    - Two or more shared tokens with containment >= 0.5, or
+    - One shared strong ASCII token (length >= 5) with containment >= 0.6.
+    """
+    if not a or not b:
+        return False
+    shared = a & b
+    if not shared:
+        return False
+    containment = len(shared) / min(len(a), len(b))
+    if len(shared) >= 2:
+        return containment >= 0.5
+    token = next(iter(shared))
+    return token.isascii() and len(token) >= 5 and containment >= 0.6
+
+
+def cluster_topics(platform_results: List[Dict[str, Any]], min_platforms: int = 2) -> List[Dict[str, Any]]:
+    """Greedy cross-platform clustering of hot-list titles.
+
+    Each cluster is seeded by the first (best-ranked) item; later items join a
+    cluster only if they come from a different platform and are similar to the
+    seed. Greedy assignment avoids transitive chaining of unrelated topics.
+    """
+    order = {slug: i for i, slug in enumerate(PLATFORM_ORDER)}
+    clusters: List[Dict[str, Any]] = []
+    for result in platform_results:
+        if result.get("status") != "ok":
+            continue
+        slug = result["platform"]
+        for it in result.get("items") or []:
+            tokens = topic_tokens(it.get("title"))
+            if not tokens:
+                continue
+            target = None
+            for cluster in clusters:
+                if slug in cluster["platforms"]:
+                    continue
+                if is_similar_topics(tokens, cluster["tokens"]):
+                    target = cluster
+                    break
+            if target is None:
+                target = {"tokens": tokens, "topic": it.get("title") or "", "platforms": set(), "members": []}
+                clusters.append(target)
+            target["platforms"].add(slug)
+            target["members"].append({
+                "platform": slug,
+                "name": result.get("name") or PLATFORM_NAMES.get(slug, slug),
+                "rank": it.get("rank"),
+                "title": it.get("title") or "",
+                "url": it.get("url"),
+                "heat_label": it.get("heat_label"),
+            })
+    merged = [c for c in clusters if len(c["platforms"]) >= min_platforms]
+    for c in merged:
+        c["members"].sort(key=lambda m: (order.get(m["platform"], 99), m.get("rank") or 999))
+        c["platforms"] = [m["platform"] for m in c["members"]]
+    merged.sort(key=lambda c: (-len(c["platforms"]), min((m.get("rank") or 999) for m in c["members"]), c["topic"]))
+    return [{
+        "topic": c["topic"],
+        "platform_count": len(c["platforms"]),
+        "platforms": c["platforms"],
+        "members": c["members"],
+    } for c in merged]
+
+
+# --------------------------------------------------------------------------- #
+# Snapshots & diff
+# --------------------------------------------------------------------------- #
+
+def save_snapshot(directory: str, result: Dict[str, Any]) -> Optional[str]:
+    """Save an ok platform result to <directory>/<platform>/<timestamp>.json."""
+    if result.get("status") != "ok":
+        return None
+    slug = result["platform"]
+    folder = os.path.join(os.path.expanduser(directory), slug)
+    os.makedirs(folder, exist_ok=True)
+    stamp = datetime.now(tz=CN_TZ).strftime("%Y%m%dT%H%M%S%f")
+    path = os.path.join(folder, f"{stamp}.json")
+    record = dict(result)
+    record["snapshot_at"] = now_iso()
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+    return path
+
+
+def _item_key(it: Dict[str, Any]) -> str:
+    text = normalize_title(it.get("title"))
+    key = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", text)
+    return key or str(it.get("url") or "")
+
+
+def _load_json(path: str) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("snapshot is not a JSON object")
+    return data
+
+
+def diff_platform(directory: str, slug: str) -> Dict[str, Any]:
+    base: Dict[str, Any] = {
+        "platform": slug,
+        "name": PLATFORM_NAMES.get(slug, slug),
+        "status": "no_snapshot",
+        "previous_at": None,
+        "current_at": None,
+        "new": [],
+        "dropped": [],
+        "moved": [],
+        "message": None,
+    }
+    folder = os.path.join(os.path.expanduser(directory), slug)
+    files = sorted(f for f in os.listdir(folder) if f.endswith(".json")) if os.path.isdir(folder) else []
+    if not files:
+        base["message"] = "no snapshots found"
+        return base
+    try:
+        current = _load_json(os.path.join(folder, files[-1]))
+    except (OSError, ValueError) as exc:
+        base["status"] = "error"
+        base["message"] = f"cannot read latest snapshot: {exc}"
+        return base
+    base["current_at"] = current.get("snapshot_at") or current.get("retrieved_at")
+    if len(files) < 2:
+        base["status"] = "baseline"
+        base["message"] = "only one snapshot; nothing to compare"
+        return base
+    try:
+        previous = _load_json(os.path.join(folder, files[-2]))
+    except (OSError, ValueError) as exc:
+        base["status"] = "error"
+        base["message"] = f"cannot read previous snapshot: {exc}"
+        return base
+    base["previous_at"] = previous.get("snapshot_at") or previous.get("retrieved_at")
+
+    prev_items = previous.get("items") or []
+    curr_items = current.get("items") or []
+    prev_map = {_item_key(it): it for it in prev_items}
+    curr_map = {_item_key(it): it for it in curr_items}
+
+    base["new"] = [{
+        "rank": it.get("rank"), "title": it.get("title") or "", "url": it.get("url"),
+    } for it in curr_items if _item_key(it) not in prev_map]
+    base["dropped"] = [{
+        "prev_rank": it.get("rank"), "title": it.get("title") or "", "url": it.get("url"),
+    } for it in prev_items if _item_key(it) not in curr_map]
+    moved = []
+    for it in curr_items:
+        key = _item_key(it)
+        old = prev_map.get(key)
+        if not old:
+            continue
+        delta = int(old.get("rank") or 0) - int(it.get("rank") or 0)
+        if delta:
+            moved.append({
+                "title": it.get("title") or "", "url": it.get("url"),
+                "prev_rank": old.get("rank"), "rank": it.get("rank"), "delta": delta,
+            })
+    moved.sort(key=lambda m: (-abs(m["delta"]), m.get("rank") or 999))
+    base["moved"] = moved
+    base["status"] = "ok"
+    return base
+
+
+def diff_snapshots(directory: str, platforms: Optional[List[str]] = None) -> Dict[str, Any]:
+    slugs = platforms or PLATFORM_ORDER
+    return {
+        "generated_at": now_iso(),
+        "dir": os.path.abspath(os.path.expanduser(directory)),
+        "platforms": [diff_platform(directory, slug) for slug in slugs],
+    }
+
+
+def render_diff_md(data: Dict[str, Any]) -> str:
+    compared = [r for r in data["platforms"] if r["status"] == "ok"]
+    missing = [r for r in data["platforms"] if r["status"] == "no_snapshot"]
+    lines = [
+        "# 热榜变化",
+        "",
+        f"- 生成时间：{data['generated_at']} | 快照目录：`{data['dir']}`",
+        f"- 汇总：{len(compared)} 个平台有对比基线 | 新上榜 {sum(len(r['new']) for r in compared)}"
+        f" | 掉榜 {sum(len(r['dropped']) for r in compared)}"
+        f" | 排名变化 {sum(len(r['moved']) for r in compared)}"
+        f" | {len(missing)} 个平台无快照",
+    ]
+    for r in data["platforms"]:
+        lines.append("")
+        head = f"## {r['name']} `{r['platform']}`"
+        if r["status"] == "no_snapshot":
+            lines.append(f"{head} — 无快照")
+            continue
+        if r["status"] == "baseline":
+            lines.append(f"{head} — 仅 1 份快照（{r['current_at']}），暂无对比基线")
+            continue
+        if r["status"] != "ok":
+            lines.append(f"{head} — {r['status']}: {r.get('message')}")
+            continue
+        lines.append(
+            f"{head} — 新上榜 {len(r['new'])} | 掉榜 {len(r['dropped'])} | 排名变化 {len(r['moved'])}"
+        )
+        lines.append(f"- 对比：{r['previous_at']} → {r['current_at']}")
+        if r["new"]:
+            lines.append("- **新上榜**")
+            for it in r["new"]:
+                line = f"  - #{it['rank']} {it['title']}"
+                if it.get("url"):
+                    line += f" <{it['url']}>"
+                lines.append(line)
+        if r["dropped"]:
+            lines.append("- **掉榜**")
+            for it in r["dropped"]:
+                line = f"  - 原 #{it['prev_rank']} {it['title']}"
+                if it.get("url"):
+                    line += f" <{it['url']}>"
+                lines.append(line)
+        if r["moved"]:
+            lines.append("- **排名变化**")
+            for it in r["moved"]:
+                arrow = "↑" if it["delta"] > 0 else "↓"
+                lines.append(f"  - {arrow}{abs(it['delta'])} #{it['prev_rank']} → #{it['rank']} {it['title']}")
+        if not (r["new"] or r["dropped"] or r["moved"]):
+            lines.append("- 与上次快照一致")
+    return "\n".join(lines).strip() + "\n"
+
+
+# --------------------------------------------------------------------------- #
 # Public API
 # --------------------------------------------------------------------------- #
 
@@ -901,9 +1185,16 @@ def fetch_hot(platform: str, *, limit: int = 10, region: str = "US", timeout: fl
 
 
 def fetch_all(*, limit: int = 10, region: str = "US", timeout: float = 15.0,
-              platforms: Optional[List[str]] = None) -> Dict[str, Any]:
-    slugs = platforms or PLATFORM_ORDER
+              platforms: Optional[List[str]] = None, cluster: bool = True) -> Dict[str, Any]:
+    slugs = PLATFORM_ORDER if platforms is None else platforms
     results: Dict[str, Dict[str, Any]] = {}
+    if not slugs:
+        return {
+            "generated_at": now_iso(), "limit": limit,
+            "summary": {"total": 0, "ok": 0, "failed": 0},
+            "platforms": [],
+            "cross_platform": [] if cluster else None,
+        }
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(slugs))) as pool:
         futures = {pool.submit(fetch_hot, slug, limit=limit, region=region, timeout=timeout): slug
                    for slug in slugs}
@@ -924,6 +1215,7 @@ def fetch_all(*, limit: int = 10, region: str = "US", timeout: float = 15.0,
         "limit": limit,
         "summary": {"total": len(ordered), "ok": ok, "failed": len(ordered) - ok},
         "platforms": ordered,
+        "cross_platform": cluster_topics(ordered) if cluster else None,
     }
 
 
@@ -960,10 +1252,33 @@ def render_all_md(data: Dict[str, Any]) -> str:
         "|---|---|---|---|---|",
     ]
     for r in data["platforms"]:
-        note = "OK" if r["status"] == "ok" else (r.get("error") or "")
+        if r["status"] == "ok":
+            note = "OK（缓存）" if r.get("cached") else "OK"
+        else:
+            note = r.get("error") or ""
         lines.append(f"| {r['name']} `{r['platform']}` | {r['status']} | {r['count']} | "
                      f"{r.get('backend') or '-'} | {note.replace('|', '/')} |")
     lines.append("")
+    cross = data.get("cross_platform")
+    if cross is not None:
+        if cross:
+            lines.append(f"## 跨平台热议话题（{len(cross)} 组，同一话题出现在 ≥2 个平台）")
+            lines.append("")
+            for idx, c in enumerate(cross, 1):
+                tags = "、".join(f"{m['name']} #{m['rank']}" for m in c["members"])
+                lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台：{tags}")
+                for m in c["members"]:
+                    line = f"   - {m['name']} #{m['rank']}：{m['title']}"
+                    if m.get("heat_label"):
+                        line += f"（{m['heat_label']}）"
+                    if m.get("url"):
+                        line += f" <{m['url']}>"
+                    lines.append(line)
+        else:
+            lines.append("## 跨平台热议话题")
+            lines.append("")
+            lines.append("- 本次抓取未发现同一话题出现在 ≥2 个平台。")
+        lines.append("")
     for r in data["platforms"]:
         if r["status"] == "ok":
             lines.append(render_platform_md(r))
@@ -1054,6 +1369,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                          help="Explicit HTTP(S) proxy URL (same as the global --proxy)")
     p_fetch.add_argument("--cache-minutes", type=int, default=argparse.SUPPRESS,
                          help="Cache successful results for N minutes (0 = off)")
+    p_fetch.add_argument("--no-cluster", action="store_true",
+                         help="With 'all': skip cross-platform topic clustering")
+    p_fetch.add_argument("--save-dir", default="",
+                         help="Save successful results as snapshots under this directory (for 'diff')")
+
+    p_diff = sub.add_parser("diff", help="Compare the latest two snapshots per platform")
+    p_diff.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
+    p_diff.add_argument("--platform", default="all", help="Platform slug, or 'all'")
+    p_diff.add_argument("--format", choices=["markdown", "json"], default="markdown")
 
     args = parser.parse_args(argv)
     set_proxy(args.proxy)
@@ -1081,6 +1405,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"- {row['name']:<10} {row['platform']:<12} ready={str(row['ready']):<5} mode={row['mode']}")
         return 0
 
+    if args.cmd == "diff":
+        target = args.platform.strip().lower()
+        if target == "all":
+            slugs = None
+        elif target in ADAPTERS:
+            slugs = [target]
+        else:
+            print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
+            return 2
+        data = diff_snapshots(args.dir, slugs)
+        if args.format == "json":
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            sys.stdout.write(render_diff_md(data))
+        return 0 if any(r["status"] in ("ok", "baseline") for r in data["platforms"]) else 2
+
     if args.cmd == "fetch":
         target = args.platform.strip().lower()
         if target == "all":
@@ -1091,8 +1431,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if bad:
                     print(f"Unknown platform(s): {', '.join(bad)}", file=sys.stderr)
                     return 2
+                if not selected:
+                    print("--platforms did not contain any platform slug", file=sys.stderr)
+                    return 2
             data = fetch_all(limit=args.limit, region=args.region, timeout=args.timeout,
-                             platforms=selected)
+                             platforms=selected, cluster=not args.no_cluster)
+            if args.save_dir:
+                for r in data["platforms"]:
+                    save_snapshot(args.save_dir, r)
             if args.format == "json":
                 print(json.dumps(data, ensure_ascii=False, indent=2))
             else:
@@ -1102,6 +1448,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
             return 2
         result = fetch_hot(target, limit=args.limit, region=args.region, timeout=args.timeout)
+        if args.save_dir:
+            save_snapshot(args.save_dir, result)
         if args.format == "json":
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:

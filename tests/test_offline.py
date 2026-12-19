@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Offline tests for social-hot (no network calls)."""
 
+import contextlib
+import io
 import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -283,6 +287,15 @@ class AdapterFixtureTests(unittest.TestCase):
         self.assertEqual(backend, "reddit_public_hot_json")
         self.assertEqual(items[0]["title"], "rd")
 
+    def test_x_non_dict_payload_falls_back(self):
+        from unittest.mock import patch
+        html_text = '<a href="https://x.com/search?q=foo">#foo</a>'
+        with patch.object(hot, "http_json", return_value=[]), \
+             patch.object(hot, "http_text", return_value=html_text):
+            items, backend = hot.hot_x(5, "US", 5)
+        self.assertEqual(backend, "trends24_html")
+        self.assertEqual(items[0]["title"], "#foo")
+
     def test_threads_token_required(self):
         old = os.environ.pop("THREADS_ACCESS_TOKEN", None)
         try:
@@ -300,6 +313,185 @@ class AdapterFixtureTests(unittest.TestCase):
             items, backend = hot.hot_threads(5, "US", 5)
         self.assertEqual(backend, "threads_official_trending")
         self.assertEqual(items[0]["title"], "topic")
+
+
+class ClusteringTests(unittest.TestCase):
+    def test_topic_tokens_chinese_and_english(self):
+        tokens = hot.topic_tokens("#iPhone18# 发布：苹果新品发布会")
+        self.assertIn("iphone18", tokens)
+        self.assertIn("苹果", tokens)
+        self.assertNotIn("发布", tokens)
+        self.assertNotIn("官方", hot.topic_tokens("官方 视频"))
+        self.assertNotIn("the", hot.topic_tokens("The News"))
+
+    def test_similar_chinese_titles(self):
+        a = hot.topic_tokens("苹果 iPhone 18 新机发布")
+        b = hot.topic_tokens("iPhone 18 苹果新机上手评测")
+        self.assertTrue(hot.is_similar_topics(a, b))
+
+    def test_unrelated_titles_not_similar(self):
+        a = hot.topic_tokens("A股三大指数集体高开")
+        b = hot.topic_tokens("某地发布寒潮蓝色预警")
+        self.assertFalse(hot.is_similar_topics(a, b))
+
+    def test_single_strong_token_rule(self):
+        self.assertTrue(hot.is_similar_topics(
+            hot.topic_tokens("OpenAI"), hot.topic_tokens("OpenAI 发布新模型")))
+        self.assertFalse(hot.is_similar_topics(
+            hot.topic_tokens("Apple stock surges"), hot.topic_tokens("Apple pie recipe")))
+
+    def test_cluster_topics_cross_platform(self):
+        results = [
+            {"platform": "weibo", "name": "微博", "status": "ok", "items": [
+                {"rank": 1, "title": "苹果 iPhone 18 新机发布", "url": "u1", "heat_label": "热度 1"},
+                {"rank": 2, "title": "完全无关的天气话题", "url": "u2", "heat_label": None},
+            ]},
+            {"platform": "bilibili", "name": "B站", "status": "ok", "items": [
+                {"rank": 3, "title": "iPhone 18 苹果新机上手评测", "url": "u3", "heat_label": "播放 9"},
+            ]},
+            {"platform": "zhihu", "name": "知乎", "status": "failed", "items": []},
+        ]
+        clusters = hot.cluster_topics(results)
+        self.assertEqual(len(clusters), 1)
+        cluster = clusters[0]
+        self.assertEqual(cluster["platform_count"], 2)
+        self.assertEqual(cluster["platforms"], ["bilibili", "weibo"])
+        self.assertEqual(cluster["members"][0]["url"], "u3")
+
+    def test_render_all_md_includes_cross_platform(self):
+        data = {
+            "generated_at": "2026-12-19T10:00:00+08:00",
+            "limit": 5,
+            "summary": {"total": 2, "ok": 2, "failed": 0},
+            "platforms": [
+                {"platform": "weibo", "name": "微博", "status": "ok", "count": 1,
+                 "backend": "mock", "retrieved_at": "t", "items": [
+                     hot.item(1, "苹果 iPhone 18 新机发布", "https://a.example/1", heat_label="热度 1")]},
+                {"platform": "bilibili", "name": "B站", "status": "ok", "count": 1,
+                 "backend": "mock", "retrieved_at": "t", "items": [
+                     hot.item(2, "iPhone 18 苹果新机上手评测", "https://b.example/2", heat_label="播放 9")]},
+            ],
+        }
+        data["cross_platform"] = hot.cluster_topics(data["platforms"])
+        md = hot.render_all_md(data)
+        self.assertIn("跨平台热议话题（1 组", md)
+        self.assertIn("2 平台：B站 #2、微博 #1", md)
+
+    def test_fetch_all_without_cluster(self):
+        original = dict(hot.ADAPTERS)
+
+        def ok(limit, region, timeout):
+            return [hot.item(1, "topic", "https://example.com", heat=10)], "mock_ok"
+
+        try:
+            hot.ADAPTERS.clear()
+            hot.ADAPTERS["bilibili"] = ok
+            hot.ADAPTERS["weibo"] = ok
+            data = hot.fetch_all(limit=3, platforms=["bilibili", "weibo"], cluster=False)
+            self.assertIsNone(data["cross_platform"])
+            data = hot.fetch_all(limit=3, platforms=["bilibili", "weibo"], cluster=True)
+            self.assertEqual(len(data["cross_platform"]), 1)
+            self.assertEqual(data["cross_platform"][0]["platforms"], ["bilibili", "weibo"])
+        finally:
+            hot.ADAPTERS.clear()
+            hot.ADAPTERS.update(original)
+
+    def test_fetch_all_empty_platforms(self):
+        data = hot.fetch_all(platforms=[])
+        self.assertEqual(data["summary"], {"total": 0, "ok": 0, "failed": 0})
+        self.assertEqual(data["cross_platform"], [])
+
+
+class SnapshotDiffTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _result(self, items, platform="bilibili", name="B站"):
+        return {"platform": platform, "name": name, "status": "ok", "backend": "mock",
+                "retrieved_at": "2026-12-19T10:00:00+08:00", "region": None,
+                "count": len(items), "items": items, "error": None}
+
+    def _item(self, rank, title):
+        return hot.item(rank, title, f"https://example.com/{rank}")
+
+    def test_save_snapshot_skips_failed(self):
+        failed = {"platform": "threads", "name": "Threads", "status": "failed", "items": []}
+        self.assertIsNone(hot.save_snapshot(self.tmp, failed))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "threads")))
+
+    def test_diff_baseline_then_changes(self):
+        first = self._result([self._item(1, "话题A"), self._item(2, "话题B"), self._item(3, "话题C")])
+        self.assertTrue(hot.save_snapshot(self.tmp, first))
+        self.assertEqual(hot.diff_platform(self.tmp, "bilibili")["status"], "baseline")
+
+        second = self._result([self._item(1, "话题B"), self._item(2, "话题D"), self._item(3, "话题A")])
+        hot.save_snapshot(self.tmp, second)
+        diff = hot.diff_platform(self.tmp, "bilibili")
+        self.assertEqual(diff["status"], "ok")
+        self.assertEqual([x["title"] for x in diff["new"]], ["话题D"])
+        self.assertEqual([x["title"] for x in diff["dropped"]], ["话题C"])
+        self.assertEqual({m["title"]: m["delta"] for m in diff["moved"]}, {"话题B": 1, "话题A": -2})
+        md = hot.render_diff_md({"generated_at": "t", "dir": self.tmp, "platforms": [diff]})
+        self.assertIn("新上榜 1", md)
+        self.assertIn("汇总：1 个平台有对比基线 | 新上榜 1 | 掉榜 1 | 排名变化 2", md)
+        self.assertIn("↑1", md)
+        self.assertIn("↓2", md)
+
+    def test_diff_ignores_punctuation_changes(self):
+        hot.save_snapshot(self.tmp, self._result([self._item(1, "话题 A！")]))
+        hot.save_snapshot(self.tmp, self._result([self._item(1, "话题A")]))
+        diff = hot.diff_platform(self.tmp, "bilibili")
+        self.assertEqual((diff["new"], diff["dropped"], diff["moved"]), ([], [], []))
+
+    def test_diff_no_snapshot(self):
+        diff = hot.diff_platform(self.tmp, "weibo")
+        self.assertEqual(diff["status"], "no_snapshot")
+        md = hot.render_diff_md({"generated_at": "t", "dir": self.tmp, "platforms": [diff]})
+        self.assertIn("无快照", md)
+
+
+class CliTests(unittest.TestCase):
+    def test_platforms_json(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["platforms", "--format", "json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(len(data["platforms"]), 12)
+        self.assertEqual(data["version"], hot.__version__)
+
+    def test_unknown_platform(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = hot.main(["fetch", "myspace"])
+        self.assertEqual(rc, 2)
+        self.assertIn("Unknown platform", err.getvalue())
+
+    def test_diff_cli_json(self):
+        tmp = tempfile.mkdtemp(prefix="social-hot-cli-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        result = {"platform": "bilibili", "name": "B站", "status": "ok", "backend": "mock",
+                  "retrieved_at": "t", "region": None, "count": 1,
+                  "items": [hot.item(1, "话题A", "https://example.com/1")], "error": None}
+        hot.save_snapshot(tmp, result)
+        result2 = dict(result, items=[hot.item(1, "话题B", "https://example.com/2")])
+        hot.save_snapshot(tmp, result2)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["diff", "--dir", tmp, "--platform", "bilibili", "--format", "json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["platforms"][0]["new"][0]["title"], "话题B")
+        self.assertEqual(data["platforms"][0]["dropped"][0]["title"], "话题A")
+
+    def test_diff_cli_no_snapshots_exit_2(self):
+        tmp = tempfile.mkdtemp(prefix="social-hot-cli-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["diff", "--dir", tmp, "--platform", "bilibili"])
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":

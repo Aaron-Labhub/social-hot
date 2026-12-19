@@ -1,6 +1,6 @@
 ---
 name: social-hot
-description: 抓取 12 个社媒平台的公开热榜 / 热门话题（B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads），输出带排名、链接、热度的 Markdown 或 JSON。当用户要"看热榜""今日热点""各平台热门话题""trending"时使用。
+description: 抓取 12 个社媒平台的公开热榜 / 热门话题（B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads），输出带排名、链接、热度的 Markdown 或 JSON，支持跨平台话题聚类与快照变化对比。当用户要"看热榜""今日热点""各平台热门话题""什么新上榜了""trending"时使用。
 ---
 
 # social-hot
@@ -26,6 +26,10 @@ python3 -IB scripts/hot.py fetch all --limit 5 --format markdown
 
 # JSON 输出（便于二次处理）
 python3 -IB scripts/hot.py fetch all --limit 5 --format json
+
+# 保存快照；之后再次抓取同一目录，再对比最近两次快照（新上榜/掉榜/排名变化）
+python3 -IB scripts/hot.py fetch all --limit 10 --save-dir snapshots
+python3 -IB scripts/hot.py diff --dir snapshots --platform all --format markdown
 ```
 
 常用参数：
@@ -36,7 +40,11 @@ python3 -IB scripts/hot.py fetch all --limit 5 --format json
 - `--proxy http://127.0.0.1:7890`：显式代理（默认忽略环境变量代理，直连）
 - `--cache-minutes N`：成功结果缓存 N 分钟（默认 0 关闭）
 - `--platforms a,b,c`：`fetch all` 时只抓指定平台
+- `--no-cluster`：`fetch all` 时关闭跨平台话题聚类（JSON 中 `cross_platform` 为 `null`）
+- `--save-dir DIR`：`fetch` 时把成功结果存为快照（`<DIR>/<platform>/<时间戳>.json`），供 `diff` 使用
 - `--format markdown|json`
+
+`diff` 子命令：`--dir DIR`（必填）、`--platform SLUG|all`（默认 `all`）、`--format`。每个平台的状态：`ok` 有对比、`baseline` 仅 1 份快照、`no_snapshot` 无快照、`error` 快照不可读。
 
 ## 平台与路径
 
@@ -62,4 +70,6 @@ python3 -IB scripts/hot.py fetch all --limit 5 --format json
 3. 平台 `status` 为 `failed` 时如实说明失败原因，不要用其他平台结果冒充。
 4. 抖音/微博/快手榜单可能含置顶或推广位导致 `platform_rank` 重复，展示时按 `rank`（顺序位次）展示。
 5. X 为美国区趋势；微信公众号为精选文章流，均需在结论中注明。
-6. 付费/商业使用前请自行确认各平台数据条款。
+6. **跨平台热议话题**是启发式聚类（标题共享 ≥2 个词元且包含度 ≥0.5，或共享 1 个 ≥5 字符英文强词元且包含度 ≥0.6），只列 ≥2 个平台的组；短词（如仅"考研"）不会合并，可能有漏合并，引用前核对原始标题。
+7. **变化对比**（`diff`）只比较每个平台最近两份成功快照；快照目录需由 `fetch --save-dir` 生成，首次运行只有基线，不产出新上榜/掉榜。
+8. 付费/商业使用前请自行确认各平台数据条款。

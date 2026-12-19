@@ -14,6 +14,8 @@
 - **并发抓取**：`fetch all` 并发请求 12 个平台，单个平台失败不影响整体
 - **两级数据源**：8 个平台免凭据直连；YouTube / Reddit 支持官方 API + 公开页兜底；Threads 走官方 API
 - **结构化输出**：Markdown 表格 + 每条链接；JSON 便于二次处理与入库
+- **跨平台话题聚类**：`fetch all` 自动把同一话题在多平台同时上榜的条目归为一组（保守启发式，零依赖）
+- **快照与变化对比**：`--save-dir` 保存每次抓取，`diff` 对比最近两次快照，列出新上榜 / 掉榜 / 排名变化
 - **可控网络**：默认直连（忽略环境变量代理），可用 `--proxy` 显式指定
 - **可诊断**：`doctor` 查看凭据与路由就绪状态；失败平台带明确原因
 
@@ -35,6 +37,10 @@ python3 -IB scripts/hot.py doctor               # 检查凭据与路由
 python3 -IB scripts/hot.py fetch bilibili --limit 10
 python3 -IB scripts/hot.py fetch all --limit 5 --format markdown
 python3 -IB scripts/hot.py fetch all --limit 5 --format json > hot.json
+
+# 保存快照，随后对比最近两次快照的变化
+python3 -IB scripts/hot.py fetch all --limit 10 --save-dir snapshots
+python3 -IB scripts/hot.py diff --dir snapshots --platform all --format markdown
 ```
 
 参数：
@@ -47,9 +53,19 @@ python3 -IB scripts/hot.py fetch all --limit 5 --format json > hot.json
 | `--proxy URL` | 显式代理，如 `http://127.0.0.1:7890`；默认直连 |
 | `--cache-minutes N` | 成功结果缓存 N 分钟（`~/.cache/social-hot`），0 为关闭 |
 | `--platforms a,b,c` | 仅 `fetch all` 生效，限定抓取的平台子集 |
+| `--no-cluster` | 仅 `fetch all` 生效，关闭跨平台话题聚类（JSON 中 `cross_platform` 为 `null`） |
+| `--save-dir DIR` | `fetch` 生效：把成功结果按 `<DIR>/<platform>/<时间戳>.json` 存为快照 |
 | `--format` | `markdown`（默认）或 `json` |
 
-退出码：`0` 成功；`2` 该平台失败（或全部失败）。
+`diff` 子命令参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--dir DIR` | 必填，`--save-dir` 写入的快照目录 |
+| `--platform SLUG` | 平台 slug 或 `all`（默认 `all`） |
+| `--format` | `markdown`（默认）或 `json` |
+
+退出码：`0` 成功（`diff` 为至少一个平台有基线或对比结果）；`2` 该平台失败 / 全部失败 / `diff` 目录无任何快照。
 
 ## 平台与数据源
 
@@ -116,7 +132,40 @@ export THREADS_ACCESS_TOKEN="..."
 }
 ```
 
-`fetch all` 输出 `{generated_at, limit, summary:{total, ok, failed}, platforms:[...]}`。
+`fetch all` 输出 `{generated_at, limit, summary:{total, ok, failed}, platforms:[...], cross_platform:[...]}`。
+
+`cross_platform` 为跨平台聚类结果（至少出现在 2 个平台）：
+
+```json
+[
+  {
+    "topic": "某品牌新机发布",
+    "platform_count": 2,
+    "platforms": ["weibo", "zhihu"],
+    "members": [
+      {"platform": "weibo", "name": "微博", "rank": 1, "title": "某品牌新机发布",
+       "url": "https://s.weibo.com/weibo?q=...", "heat_label": "热度 13632778"},
+      {"platform": "zhihu", "name": "知乎", "rank": 3, "title": "如何评价某品牌新机发布？",
+       "url": "https://www.zhihu.com/question/...", "heat_label": "6681 万热度"}
+    ]
+  }
+]
+```
+
+`diff` 输出 `{generated_at, dir, platforms:[...]}`，每个平台：
+
+```json
+{
+  "platform": "bilibili", "name": "B站", "status": "ok",
+  "previous_at": "2026-12-19T09:51:47+08:00", "current_at": "2026-12-19T09:52:22+08:00",
+  "new": [{"rank": 2, "title": "新话题", "url": "https://..."}],
+  "dropped": [{"prev_rank": 4, "title": "掉榜话题", "url": "https://..."}],
+  "moved": [{"title": "上升话题", "url": "https://...", "prev_rank": 3, "rank": 1, "delta": 2}],
+  "message": null
+}
+```
+
+`status` 取值：`ok`（有对比）、`baseline`（仅 1 份快照）、`no_snapshot`（无快照）、`error`（快照不可读）。`delta` 为正表示排名上升。
 
 ## 已知限制
 
@@ -127,6 +176,8 @@ export THREADS_ACCESS_TOKEN="..."
 5. **YouTube / Reddit** 的公开兜底页在部分网络环境（如中国大陆直连）不可达，建议配置官方 Key 或使用 `--proxy`。
 6. **Threads** 无免费公开热榜，必须官方 Token，且仅支持 BR/JP/TW/US/VN。
 7. 热榜是实时快照，平台随时可能调整接口；适配器集中在 `scripts/hot.py` 的 `hot_*` 函数，便于单独修复。
+8. **跨平台聚类是保守启发式**：中文按二元组、英文按单词做词元，标题共享 ≥2 个词元且包含度 ≥0.5 才归组（或共享一个 ≥5 字符的英文强词元且包含度 ≥0.6）。只输出 ≥2 个平台的组，每组每个平台只保留排名最高的 1 条；短词（如仅「考研」二字）不会与其他标题合并。结果用于辅助判断，结论前请人工核对原文。
+9. **快照只保存成功结果**：`--save-dir` 不写入失败平台；`diff` 对比每个平台最近两份快照，按标题归一化（忽略大小写、标点、`#`）匹配条目。
 
 ## English
 
@@ -140,14 +191,16 @@ python3 -IB scripts/hot.py fetch bilibili --limit 10 --format json
 ```
 
 Output items include rank, title, url, author, heat, metrics, published_at and
-source backend. Official API credentials are optional for YouTube and Reddit, and
-required for Threads (see `doctor`). Use `--proxy` on networks that cannot reach
-some platforms directly.
+source backend. `fetch all` also returns `cross_platform` clusters (topics trending
+on two or more platforms). Use `fetch --save-dir DIR` plus `diff --dir DIR` to track
+new, dropped and moved entries between the latest two snapshots. Official API
+credentials are optional for YouTube and Reddit, and required for Threads (see
+`doctor`). Use `--proxy` on networks that cannot reach some platforms directly.
 
 ## 测试
 
 ```bash
-python3 -IB tests/test_offline.py   # 24 项离线单测，不联网（12 平台适配器均有 fixture 覆盖）
+python3 -IB tests/test_offline.py   # 41 项离线单测，不联网（12 平台适配器 + 聚类 + 快照 diff + CLI）
 ```
 
 ## 开源发布清单
