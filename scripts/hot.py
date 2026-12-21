@@ -16,6 +16,8 @@ Usage
   python3 -IB scripts/hot.py diff --dir snapshots
   python3 -IB scripts/hot.py trend --dir snapshots
   python3 -IB scripts/hot.py brief --dir snapshots --top 5
+  python3 -IB scripts/hot.py brief --dir snapshots --format html --output-dir web --refresh 300
+  python3 -IB scripts/hot.py schedule install --snap-dir snapshots --brief-dir web
 """
 
 from __future__ import annotations
@@ -27,10 +29,14 @@ import gzip
 import html as html_lib
 import json
 import os
+import plistlib
 import random
 import re
+import shlex
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -43,7 +49,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1941,6 +1947,297 @@ def render_brief_md(data: Dict[str, Any]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+_BRIEF_CSS = """
+:root{--bg:#f6f7f9;--card:#ffffff;--fg:#1c1f23;--muted:#5f6b7a;--line:#e4e7ec;--accent:#2563eb;--accent-soft:#eaf1ff;--warn:#b45309;--warn-soft:#fff4e0;--ok:#047857;--ok-soft:#e6f6ef;--chip:#f1f3f5}
+@media (prefers-color-scheme: dark){:root{--bg:#0f1216;--card:#171b21;--fg:#e6e9ee;--muted:#98a2b3;--line:#2a3038;--accent:#6ea8ff;--accent-soft:#1b2a44;--warn:#f5b45c;--warn-soft:#33270f;--ok:#5fd3a0;--ok-soft:#113326;--chip:#20262e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+.wrap{max-width:1080px;margin:0 auto;padding:28px 20px 60px}
+header.top{padding:8px 0 18px;border-bottom:1px solid var(--line);margin-bottom:20px}
+.eyebrow{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:0 0 6px}
+h1{font-size:26px;line-height:1.3;margin:0 0 8px;font-weight:600}
+.meta{color:var(--muted);font-size:13px;margin:0}
+nav.toc{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+nav.toc a{font-size:13px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;color:var(--muted)}
+nav.toc a:hover{color:var(--accent);border-color:var(--accent);text-decoration:none}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin:18px 0 6px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.stat .num{font-size:22px;font-weight:600;line-height:1.2}
+.stat .lbl{font-size:12px;color:var(--muted);margin-top:2px}
+section{margin-top:30px}
+h2{font-size:18px;margin:0 0 12px;font-weight:600;display:flex;align-items:center;gap:8px}
+h2 .count{font-size:12px;font-weight:500;color:var(--muted);background:var(--chip);border-radius:999px;padding:1px 8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:12px}
+.topic{font-size:16px;font-weight:600;margin:0 0 6px}
+.badges{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 10px}
+.badge{font-size:12px;padding:1px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
+.badge.plain{background:var(--chip);color:var(--muted)}
+ul.members{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+ul.members li{display:flex;gap:8px;flex-wrap:wrap;align-items:baseline;font-size:13.5px}
+.member-plat{color:var(--muted);min-width:74px;font-size:12.5px}
+.heat{color:var(--muted);font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.plat-card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.plat-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:8px}
+.plat-name{font-size:15px;font-weight:600}
+.plat-time{font-size:12px;color:var(--muted)}
+ol.ranked{margin:0;padding-left:22px;display:grid;gap:5px;font-size:13.5px}
+ol.ranked li::marker{color:var(--muted)}
+.scroll{max-height:430px;overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--card);margin-bottom:12px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:500;color:var(--muted);font-size:12px;position:sticky;top:0;background:var(--card)}
+tr:last-child td{border-bottom:none}
+.up{color:var(--ok);font-weight:500}
+.down{color:var(--warn);font-weight:500}
+.steps{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:8px 0 0}
+.step{display:inline-flex;align-items:center;gap:6px;background:var(--chip);border-radius:999px;padding:3px 10px;font-size:12.5px}
+.step .t{color:var(--muted);font-size:11.5px}
+.arrow{color:var(--muted)}
+.change-group{margin-bottom:10px}
+.change-title{font-size:13.5px;font-weight:600;margin-bottom:6px}
+ul.change-list{list-style:none;margin:0 0 8px;padding:0;display:grid;gap:4px;font-size:13px}
+.tag{display:inline-block;font-size:11.5px;border-radius:6px;padding:0 6px;margin-right:6px;background:var(--ok-soft);color:var(--ok)}
+.tag.drop{background:var(--warn-soft);color:var(--warn)}
+.tag.move{background:var(--accent-soft);color:var(--accent)}
+.note{color:var(--muted);font-size:13px}
+.empty{color:var(--muted);font-size:13px;margin:0}
+footer{margin-top:36px;padding-top:14px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
+@media (max-width:600px){.wrap{padding:18px 14px 40px}h1{font-size:21px}}
+"""
+
+
+def _esc(value: Any) -> str:
+    return html_lib.escape(str(value if value is not None else ""), quote=True)
+
+
+def _safe_url(url: Any) -> str:
+    text = str(url or "").strip()
+    if re.match(r"^https?://", text, re.IGNORECASE):
+        return _esc(text)
+    return ""
+
+
+def _html_link(title: Any, url: Any) -> str:
+    safe = _safe_url(url)
+    text = _esc(title)
+    if safe:
+        return f'<a href="{safe}" target="_blank" rel="noopener">{text}</a>'
+    return text
+
+
+def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
+    """Render the daily brief as a self-contained, regenerable HTML page."""
+    s = data["summary"]
+    top = data.get("top") or 0
+    refresh_tag = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh and refresh > 0 else ""
+
+    stats = [
+        ("跨平台热议", s["cross_platform_topics"]),
+        ("新上榜", s["new_items"]),
+        ("掉榜", s["dropped_items"]),
+        ("排名变化", s["moved_items"]),
+        ("持续在榜", s["persistent_items"]),
+        ("热度上升", s["rising_items"]),
+        ("跨平台扩散", s["diffusion_topics"]),
+    ]
+    stat_html = "".join(
+        f'<div class="stat"><div class="num">{_esc(num)}</div><div class="lbl">{_esc(lbl)}</div></div>'
+        for lbl, num in stats
+    )
+
+    # 1. cross-platform topics
+    cross = data["cross_platform"][:top] if top else data["cross_platform"]
+    if cross:
+        cross_parts = []
+        for c in cross:
+            best: Dict[str, Dict[str, Any]] = {}
+            for m in c["members"]:
+                best.setdefault(m["platform"], m)
+            badges = "".join(
+                f'<span class="badge">{_esc(m["name"])} #{_esc(m["rank"])}</span>' for m in best.values()
+            )
+            members = "".join(
+                '<li><span class="member-plat">{} #{}</span>{}<span class="heat">{}</span></li>'.format(
+                    _esc(m["name"]), _esc(m["rank"]), _html_link(m["title"], m.get("url")),
+                    _esc(m.get("heat_label") or ""))
+                for m in c["members"]
+            )
+            cross_parts.append(
+                f'<div class="card"><div class="topic">{_esc(c["topic"])}</div>'
+                f'<div class="badges">{badges}</div><ul class="members">{members}</ul></div>'
+            )
+        cross_html = "".join(cross_parts)
+    else:
+        cross_html = '<p class="empty">当日快照未发现同一话题出现在 ≥2 个平台。</p>'
+
+    # 2. changes
+    change_parts = []
+    for r in data["changes"]:
+        if r["status"] != "ok" or not (r["new"] or r["dropped"] or r["moved"]):
+            continue
+        rows = []
+        for it in r["new"]:
+            rows.append(f'<li><span class="tag">新上榜</span>#{_esc(it["rank"])} {_html_link(it["title"], it.get("url"))}</li>')
+        for it in r["dropped"]:
+            rows.append(f'<li><span class="tag drop">掉榜</span>原 #{_esc(it["prev_rank"])} {_html_link(it["title"], it.get("url"))}</li>')
+        moved = r["moved"][:top] if top else r["moved"]
+        for it in moved:
+            arrow = "↑" if it["delta"] > 0 else "↓"
+            rows.append(
+                f'<li><span class="tag move">{arrow}{abs(int(it["delta"]))}</span>'
+                f'#{_esc(it["prev_rank"])} → #{_esc(it["rank"])} {_html_link(it["title"], it.get("url"))}</li>'
+            )
+        change_parts.append(
+            f'<div class="card change-group"><div class="change-title">{_esc(r["name"])} '
+            f'<span class="badge plain">{_esc(r["platform"])}</span></div>'
+            f'<ul class="change-list">{"".join(rows)}</ul></div>'
+        )
+    changes_html = "".join(change_parts) or '<p class="empty">各平台与上一份快照相比无变化，或仅有 1 份快照（暂无对比基线）。</p>'
+
+    # 3. trend: diffusion / persistent / rising
+    diffusion = data["trend"]["diffusion"][:top] if top else data["trend"]["diffusion"]
+    if diffusion:
+        diff_parts = []
+        for c in diffusion:
+            steps = []
+            for i, o in enumerate(c["order"]):
+                if i:
+                    steps.append('<span class="arrow">→</span>')
+                steps.append(
+                    f'<span class="step"><b>{_esc(o["name"])}</b> #{_esc(o["rank"])}'
+                    f'<span class="t">{_esc(_short_time(o["first_seen"]))}</span></span>'
+                )
+            diff_parts.append(
+                f'<div class="card"><div class="topic">{_esc(c["topic"])}</div>'
+                f'<div class="meta">{_esc(c["platform_count"])} 平台 · 跨 {_esc(c["span_minutes"])} 分钟</div>'
+                f'<div class="steps">{"".join(steps)}</div></div>'
+            )
+        diffusion_html = "".join(diff_parts)
+    else:
+        diffusion_html = '<p class="empty">窗口内无跨平台扩散话题。</p>'
+
+    persistent_rows = []
+    for r in data["trend"]["platforms"]:
+        for p in r.get("persistent") or []:
+            persistent_rows.append((r["name"], p))
+    persistent_rows.sort(key=lambda x: (-x[1]["streak"], x[1].get("rank") if isinstance(x[1].get("rank"), int) else 999))
+    if persistent_rows:
+        body_rows = []
+        for pname, p in persistent_rows:
+            delta = p.get("rank_delta")
+            if delta:
+                cls = "up" if delta > 0 else "down"
+                arrow = "↑" if delta > 0 else "↓"
+                delta_html = f'<span class="{cls}">{arrow}{abs(int(delta))}</span>'
+            else:
+                delta_html = '<span class="note">—</span>'
+            body_rows.append(
+                f'<tr><td>{_esc(pname)}</td><td>#{_esc(p["rank"])}</td>'
+                f'<td>{_html_link(p["title"], p.get("url"))}</td>'
+                f'<td>连续 {_esc(p["streak"])} 次</td>'
+                f'<td>{_esc(p["appearances"])}/{_esc(p["snapshots_total"])} 份</td>'
+                f'<td>{delta_html}</td></tr>'
+            )
+        persistent_html = (
+            '<div class="scroll"><table><thead><tr><th>平台</th><th>排名</th><th>话题</th>'
+            '<th>连续在榜</th><th>在榜份数</th><th>排名变化</th></tr></thead><tbody>'
+            + "".join(body_rows) + "</tbody></table></div>"
+        )
+    else:
+        persistent_html = '<p class="empty">暂无连续在榜条目（需要至少 2 份快照）。</p>'
+
+    rising_rows = []
+    for r in data["trend"]["platforms"]:
+        for p in r.get("rising") or []:
+            rising_rows.append((0 if p["basis"] == "heat" else 1,
+                                p.get("heat_growth_pct") or 0.0, p.get("rank_delta") or 0, r["name"], p))
+    rising_rows.sort(key=lambda x: (x[0], -x[1], -x[2]))
+    if rising_rows:
+        body_rows = []
+        for basis, _pct, _delta, pname, p in rising_rows:
+            if basis == 0:
+                change_html = f'<span class="up">热度 +{_esc(p["heat_growth_pct"])}%</span>'
+                detail = f'{_fmt_num(p["first_heat"])} → {_fmt_num(p["heat"])}'
+                if p.get("span_minutes") is not None:
+                    detail += f'（{_fmt_span(p["span_minutes"])}）'
+            else:
+                change_html = f'<span class="up">排名 ↑{_esc(p["rank_delta"])}</span>'
+                detail = f'#{_esc(p["first_rank"])} → #{_esc(p["rank"])}（无热度值）'
+            body_rows.append(
+                f'<tr><td>{_esc(pname)}</td><td>{_html_link(p["title"], p.get("url"))}</td>'
+                f'<td>{change_html}</td><td class="note">{_esc(detail)}</td></tr>'
+            )
+        rising_html = (
+            '<div class="scroll"><table><thead><tr><th>平台</th><th>话题</th><th>变化</th><th>详情</th>'
+            '</tr></thead><tbody>' + "".join(body_rows) + "</tbody></table></div>"
+        )
+    else:
+        rising_html = '<p class="empty">暂无上升条目。</p>'
+
+    # 4. per-platform top lists
+    plat_cards = []
+    for r in data["platforms"]:
+        items = r.get("items") or []
+        items = items[:top] if top else items
+        lis = []
+        for it in items:
+            heat = it.get("heat_label") or (f"heat {it['heat']}" if it.get("heat") is not None else "")
+            lis.append(f'<li>{_html_link(it["title"], it.get("url"))} <span class="heat">{_esc(heat)}</span></li>')
+        plat_cards.append(
+            f'<div class="plat-card"><div class="plat-head"><span class="plat-name">{_esc(r["name"])} '
+            f'<span class="badge plain">{_esc(r["platform"])}</span></span>'
+            f'<span class="plat-time">{_esc(_short_time(r.get("snapshot_at")))}</span></div>'
+            f'<ol class="ranked">{"".join(lis)}</ol></div>'
+        )
+    platforms_html = f'<div class="grid">{"".join(plat_cards)}</div>' if plat_cards else '<p class="empty">当日无平台快照。</p>'
+
+    # 5. notes
+    notes = []
+    if data["missing"]:
+        missing_badges = "".join(
+            f'<span class="badge plain">{_esc(m["name"])} · {_esc(m["platform"])}</span>' for m in data["missing"]
+        )
+        notes.append(f'<p class="note">当日无快照平台：</p><div class="badges">{missing_badges}</div>')
+    notes.append('<p class="note">热度口径各平台不同（热度 / 播放 / 搜索人数 / 无热度值），不可跨平台比较数值。</p>')
+    notes.append('<p class="note">跨平台聚类、扩散顺序与趋势均为启发式结果，引用前请核对原始标题与链接。</p>')
+
+    refresh_note = f" · 页面每 {int(refresh)} 秒自动刷新" if refresh and refresh > 0 else ""
+    generated = _esc(data["generated_at"])
+    title = _esc(data["title"])
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"{refresh_tag}\n"
+        f"<title>{title}</title>\n<style>{_BRIEF_CSS}</style>\n</head>\n<body>\n"
+        '<div class="wrap">\n'
+        '<header class="top">\n'
+        '<p class="eyebrow">social-hot · 每日热点简报</p>\n'
+        f"<h1>{title}</h1>\n"
+        f'<p class="meta">日期 {_esc(data["date"])} · 生成时间 {generated} · '
+        f'收录 {_esc(s["platforms_included"])}/{_esc(s["platforms_total"])} 个平台 · '
+        f'共 {_esc(s["items_total"])} 条</p>\n'
+        '<nav class="toc"><a href="#topics">跨平台热议</a><a href="#changes">新上榜与变化</a>'
+        '<a href="#trend">趋势亮点</a><a href="#platforms">各平台榜单</a><a href="#notes">数据说明</a></nav>\n'
+        "</header>\n"
+        f'<div class="stats">{stat_html}</div>\n'
+        f'<section id="topics"><h2>跨平台热议话题 <span class="count">{len(data["cross_platform"])} 组</span></h2>{cross_html}</section>\n'
+        f'<section id="changes"><h2>新上榜与排名变化 <span class="count">较上一份快照</span></h2>{changes_html}</section>\n'
+        '<section id="trend"><h2>趋势亮点</h2>\n'
+        f'<h3 style="font-size:14px;margin:14px 0 8px;font-weight:600">跨平台扩散顺序</h3>{diffusion_html}\n'
+        f'<h3 style="font-size:14px;margin:18px 0 8px;font-weight:600">持续在榜</h3>{persistent_html}\n'
+        f'<h3 style="font-size:14px;margin:18px 0 8px;font-weight:600">热度增速</h3>{rising_html}\n'
+        "</section>\n"
+        f'<section id="platforms"><h2>各平台 Top {_esc(top)}</h2>{platforms_html}</section>\n'
+        f'<section id="notes"><h2>数据说明</h2>{"".join(notes)}</section>\n'
+        f'<footer>由 social-hot v{_esc(__version__)} 生成 · 快照目录 {_esc(data["dir"])} · 生成于 {generated}{refresh_note}</footer>\n'
+        "</div>\n</body>\n</html>\n"
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Public API
 # --------------------------------------------------------------------------- #
@@ -2257,6 +2554,334 @@ def render_doctor_live_md(data: Dict[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Scheduling (launchd on macOS, crontab elsewhere)
+# --------------------------------------------------------------------------- #
+
+_SCHED_LABELS = {"collect": "com.social-hot.collect", "brief": "com.social-hot.brief"}
+_CRON_BEGIN = "# >>> social-hot schedule >>>"
+_CRON_END = "# <<< social-hot schedule <<<"
+
+
+def _parse_hhmm(text: str) -> Tuple[int, int]:
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(text or ""))
+    if not m:
+        raise ValueError(f"invalid time '{text}', expected HH:MM")
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"invalid time '{text}', expected HH:MM (00:00-23:59)")
+    return hour, minute
+
+
+def _parse_times(text: str) -> List[Tuple[int, int]]:
+    times: List[Tuple[int, int]] = []
+    for part in str(text or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        item = _parse_hhmm(part)
+        if item not in times:
+            times.append(item)
+    if not times:
+        raise ValueError("no fetch times given")
+    return sorted(times)
+
+
+def _cmd_str(cmd: List[str]) -> str:
+    return " ".join(shlex.quote(x) for x in cmd)
+
+
+def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_path: str = "",
+                        times: str = "09:00,14:00,21:00", brief_time: str = "21:05",
+                        limit: int = 10, keep: int = 90, top: int = 5, refresh: int = 300,
+                        python: Optional[str] = None, script: Optional[str] = None) -> Dict[str, Any]:
+    """Describe the recurring jobs: fetch + regenerate HTML page, plus a daily brief refresh."""
+    skill = os.path.abspath(os.path.expanduser(skill_dir))
+    snap = os.path.abspath(os.path.expanduser(snap_dir))
+    brief_out = os.path.abspath(os.path.expanduser(brief_dir))
+    log = os.path.abspath(os.path.expanduser(log_path)) if log_path else os.path.join(brief_out, "social-hot-schedule.log")
+    py = python or sys.executable or "python3"
+    entry = script or "scripts/hot.py"
+    fetch_times = _parse_times(times)
+    brief_at = _parse_hhmm(brief_time) if str(brief_time or "").strip() else None
+    fetch_cmd = [py, "-IB", entry, "fetch", "all", "--limit", str(limit),
+                 "--save-dir", snap, "--keep", str(keep), "--format", "markdown"]
+    brief_cmd = [py, "-IB", entry, "brief", "--dir", snap, "--top", str(top),
+                 "--format", "html", "--output-dir", brief_out]
+    if refresh and refresh > 0:
+        brief_cmd += ["--refresh", str(refresh)]
+    return {
+        "skill_dir": skill, "snap_dir": snap, "brief_dir": brief_out, "log": log,
+        "python": py, "fetch_times": fetch_times, "brief_time": brief_at,
+        "limit": limit, "keep": keep, "top": top, "refresh": refresh,
+        "fetch_cmd": fetch_cmd, "brief_cmd": brief_cmd,
+        "page": os.path.join(brief_out, "index.html"),
+    }
+
+
+def _fetch_shell(spec: Dict[str, Any]) -> str:
+    return "cd " + shlex.quote(spec["skill_dir"]) + " && " + _cmd_str(spec["fetch_cmd"])
+
+
+def _brief_shell(spec: Dict[str, Any]) -> str:
+    return "cd " + shlex.quote(spec["skill_dir"]) + " && " + _cmd_str(spec["brief_cmd"])
+
+
+def _collect_shell(spec: Dict[str, Any]) -> str:
+    return _fetch_shell(spec) + " && " + _cmd_str(spec["brief_cmd"])
+
+
+def cron_block(spec: Dict[str, Any]) -> str:
+    lines = [_CRON_BEGIN]
+    by_minute: Dict[int, List[int]] = {}
+    for hour, minute in spec["fetch_times"]:
+        by_minute.setdefault(minute, []).append(hour)
+    for minute in sorted(by_minute):
+        hours = ",".join(str(h) for h in sorted(set(by_minute[minute])))
+        lines.append(
+            f"{minute} {hours} * * * {_collect_shell(spec)} >> {shlex.quote(spec['log'])} 2>&1"
+        )
+    if spec["brief_time"]:
+        hour, minute = spec["brief_time"]
+        lines.append(
+            f"{minute} {hour} * * * {_brief_shell(spec)} >> {shlex.quote(spec['log'])} 2>&1"
+        )
+    lines.append(_CRON_END)
+    return "\n".join(lines)
+
+
+def _read_crontab() -> str:
+    proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout
+
+
+def _write_crontab(text: str) -> None:
+    proc = subprocess.run(["crontab", "-"], input=text, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "crontab update failed")
+
+
+def _strip_cron_block(text: str) -> str:
+    kept: List[str] = []
+    inside = False
+    for line in text.splitlines():
+        if line.strip() == _CRON_BEGIN:
+            inside = True
+            continue
+        if line.strip() == _CRON_END:
+            inside = False
+            continue
+        if not inside:
+            kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join(kept)
+
+
+def install_cron(spec: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
+    block = cron_block(spec)
+    if dry_run:
+        return {"backend": "cron", "installed": False, "dry_run": True, "block": block,
+                "page": spec["page"], "log": spec["log"]}
+    current = _read_crontab()
+    kept = _strip_cron_block(current)
+    new_text = (kept + "\n\n" if kept else "") + block + "\n"
+    _write_crontab(new_text)
+    return {"backend": "cron", "installed": True, "dry_run": False, "block": block,
+            "page": spec["page"], "log": spec["log"]}
+
+
+def _launch_agents_dir() -> str:
+    return os.path.expanduser("~/Library/LaunchAgents")
+
+
+def launchd_plists(spec: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    plists: Dict[str, Dict[str, Any]] = {
+        "collect": {
+            "Label": _SCHED_LABELS["collect"],
+            "ProgramArguments": ["/bin/sh", "-c", _collect_shell(spec)],
+            "WorkingDirectory": spec["skill_dir"],
+            "StartCalendarInterval": [{"Hour": h, "Minute": m} for h, m in spec["fetch_times"]],
+            "StandardOutPath": spec["log"],
+            "StandardErrorPath": spec["log"],
+            "RunAtLoad": False,
+        }
+    }
+    if spec["brief_time"]:
+        hour, minute = spec["brief_time"]
+        plists["brief"] = {
+            "Label": _SCHED_LABELS["brief"],
+            "ProgramArguments": ["/bin/sh", "-c", _brief_shell(spec)],
+            "WorkingDirectory": spec["skill_dir"],
+            "StartCalendarInterval": [{"Hour": hour, "Minute": minute}],
+            "StandardOutPath": spec["log"],
+            "StandardErrorPath": spec["log"],
+            "RunAtLoad": False,
+        }
+    return plists
+
+
+def _launchd_target(label: str) -> str:
+    return f"gui/{os.getuid()}/{label}"
+
+
+def _launchd_loaded(label: str) -> bool:
+    if not shutil.which("launchctl"):
+        return False
+    proc = subprocess.run(["launchctl", "print", _launchd_target(label)], capture_output=True, text=True)
+    return proc.returncode == 0
+
+
+def install_launchd(spec: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
+    plists = launchd_plists(spec)
+    folder = _launch_agents_dir()
+    paths = {key: os.path.join(folder, _SCHED_LABELS[key] + ".plist") for key in plists}
+    if dry_run:
+        preview = {paths[key]: plistlib.dumps(plists[key]).decode("utf-8") for key in plists}
+        return {"backend": "launchd", "installed": False, "dry_run": True, "plists": preview,
+                "page": spec["page"], "log": spec["log"]}
+    if not shutil.which("launchctl"):
+        raise RuntimeError("launchctl not found (launchd backend requires macOS)")
+    os.makedirs(folder, exist_ok=True)
+    for key, data in plists.items():
+        with open(paths[key], "wb") as fh:
+            plistlib.dump(data, fh)
+    loaded: List[str] = []
+    for key, label in _SCHED_LABELS.items():
+        if key not in plists:
+            stale = os.path.join(folder, label + ".plist")
+            subprocess.run(["launchctl", "bootout", _launchd_target(label)], capture_output=True)
+            if os.path.exists(stale):
+                os.remove(stale)
+            continue
+        subprocess.run(["launchctl", "bootout", _launchd_target(label)], capture_output=True)
+        proc = subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", paths[key]],
+                              capture_output=True, text=True)
+        if proc.returncode != 0 or not _launchd_loaded(label):
+            subprocess.run(["launchctl", "load", "-w", paths[key]], capture_output=True, text=True)
+        if not _launchd_loaded(label):
+            raise RuntimeError(
+                f"wrote {paths[key]} but launchctl could not load it "
+                f"({proc.stderr.strip() or 'bootstrap failed'}). "
+                f"Run this in a normal Terminal session: launchctl bootstrap gui/$(id -u) {shlex.quote(paths[key])}"
+            )
+        loaded.append(paths[key])
+    return {"backend": "launchd", "installed": True, "dry_run": False, "plists": paths,
+            "page": spec["page"], "log": spec["log"]}
+
+
+def uninstall_launchd(dry_run: bool = False) -> Dict[str, Any]:
+    folder = _launch_agents_dir()
+    removed: List[str] = []
+    if not dry_run:
+        for label in _SCHED_LABELS.values():
+            path = os.path.join(folder, label + ".plist")
+            subprocess.run(["launchctl", "bootout", _launchd_target(label)], capture_output=True)
+            if os.path.exists(path):
+                os.remove(path)
+                removed.append(path)
+    return {"backend": "launchd", "removed": removed, "dry_run": dry_run}
+
+
+def launchd_status() -> Dict[str, Any]:
+    folder = _launch_agents_dir()
+    rows = []
+    for key, label in _SCHED_LABELS.items():
+        path = os.path.join(folder, label + ".plist")
+        rows.append({"job": key, "label": label, "plist": path,
+                     "exists": os.path.exists(path), "loaded": _launchd_loaded(label)})
+    return {"backend": "launchd", "jobs": rows}
+
+
+def cron_status() -> Dict[str, Any]:
+    text = _read_crontab()
+    installed = _CRON_BEGIN in text
+    lines: List[str] = []
+    if installed:
+        inside = False
+        for line in text.splitlines():
+            if line.strip() == _CRON_BEGIN:
+                inside = True
+                continue
+            if line.strip() == _CRON_END:
+                inside = False
+                continue
+            if inside and line.strip():
+                lines.append(line)
+    return {"backend": "cron", "installed": installed, "lines": lines}
+
+
+def resolve_backend(name: str) -> str:
+    name = (name or "auto").lower()
+    if name in ("launchd", "cron"):
+        return name
+    if sys.platform == "darwin" and shutil.which("launchctl"):
+        return "launchd"
+    return "cron"
+
+
+def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, log_path: str = "",
+                 times: str = "09:00,14:00,21:00", brief_time: str = "21:05", limit: int = 10,
+                 keep: int = 90, top: int = 5, refresh: int = 300, backend: str = "auto",
+                 python: str = "", dry_run: bool = False) -> Tuple[int, str]:
+    chosen = resolve_backend(backend)
+    try:
+        if action == "status":
+            if chosen == "launchd":
+                st = launchd_status()
+                lines = ["backend: launchd"]
+                for row in st["jobs"]:
+                    lines.append(f"- {row['label']}: plist={'yes' if row['exists'] else 'no'} "
+                                 f"loaded={'yes' if row['loaded'] else 'no'} ({row['plist']})")
+                return 0, "\n".join(lines) + "\n"
+            st = cron_status()
+            lines = ["backend: cron", f"installed: {'yes' if st['installed'] else 'no'}"]
+            lines += ["  " + line for line in st["lines"]]
+            return 0, "\n".join(lines) + "\n"
+
+        if action == "uninstall":
+            if chosen == "launchd":
+                res = uninstall_launchd(dry_run=dry_run)
+                return 0, f"launchd schedule removed: {len(res['removed'])} plist(s)\n"
+            removed = False
+            if not dry_run:
+                text = _read_crontab()
+                removed = _CRON_BEGIN in text
+                if removed:
+                    kept = _strip_cron_block(text)
+                    _write_crontab(kept + ("\n" if kept else ""))
+            return 0, f"cron schedule {'removed' if removed else 'not installed'}\n"
+
+        skill_abs = os.path.abspath(os.path.expanduser(skill_dir))
+        script_arg = None
+        if not os.path.exists(os.path.join(skill_abs, "scripts", "hot.py")):
+            script_arg = os.path.abspath(__file__)
+        spec = build_schedule_spec(skill_dir=skill_dir, snap_dir=snap_dir, brief_dir=brief_dir,
+                                   log_path=log_path, times=times, brief_time=brief_time,
+                                   limit=limit, keep=keep, top=top, refresh=refresh,
+                                   python=python or None, script=script_arg)
+        if chosen == "launchd":
+            res = install_launchd(spec, dry_run=dry_run)
+            lines = ["backend: launchd" + (" (dry-run)" if dry_run else "")]
+            if dry_run:
+                for path, content in res["plists"].items():
+                    lines += ["", f"# {path}", content.rstrip()]
+            else:
+                for path in res["plists"].values():
+                    lines.append(f"- loaded {path}")
+            lines += ["", f"collect: {_collect_shell(spec)}", f"brief: {_brief_shell(spec)}",
+                      f"log: {spec['log']}", f"page: {spec['page']}"]
+            return 0, "\n".join(lines) + "\n"
+        res = install_cron(spec, dry_run=dry_run)
+        lines = ["backend: cron" + (" (dry-run)" if dry_run else ""), res["block"],
+                 f"log: {spec['log']}", f"page: {spec['page']}"]
+        return 0, "\n".join(lines) + "\n"
+    except (ValueError, RuntimeError, OSError) as exc:
+        return 2, f"schedule {action} failed: {exc}\n"
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -2336,7 +2961,35 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_brief.add_argument("--top", type=int, default=5, help="Items per platform / list (default 5)")
     p_brief.add_argument("--title", default="", help="Custom brief title")
     p_brief.add_argument("--output", default="", help="Also write the rendered brief to this file")
-    p_brief.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_brief.add_argument("--output-dir", default="",
+                         help="Write the brief into this directory: index.html for html, "
+                              "social-hot-每日简报-<date>.md/.json otherwise")
+    p_brief.add_argument("--refresh", type=int, default=0,
+                         help="With --format html: auto-refresh the page every N seconds (0 = off)")
+    p_brief.add_argument("--format", choices=["markdown", "json", "html"], default="markdown")
+
+    p_sched = sub.add_parser("schedule", help="Install/remove the built-in OS schedule "
+                                              "(launchd on macOS, crontab on Linux)")
+    p_sched.add_argument("action", choices=["install", "uninstall", "status"])
+    p_sched.add_argument("--backend", choices=["auto", "launchd", "cron"], default="auto")
+    p_sched.add_argument("--times", default="09:00,14:00,21:00",
+                         help="Comma-separated fetch times HH:MM (default 09:00,14:00,21:00)")
+    p_sched.add_argument("--brief-time", default="21:05",
+                         help="Daily brief refresh time HH:MM (empty string to disable)")
+    p_sched.add_argument("--snap-dir", default="./social-hot-snapshots",
+                         help="Snapshot directory (default ./social-hot-snapshots)")
+    p_sched.add_argument("--brief-dir", default=".",
+                         help="Directory for the regenerated index.html page and log (default .)")
+    p_sched.add_argument("--log", default="", help="Log file (default <brief-dir>/social-hot-schedule.log)")
+    p_sched.add_argument("--limit", type=int, default=10, help="Items per platform for scheduled fetches")
+    p_sched.add_argument("--keep", type=int, default=90, help="Snapshots kept per platform (default 90)")
+    p_sched.add_argument("--top", type=int, default=5, help="Items per platform / list on the page")
+    p_sched.add_argument("--refresh", type=int, default=300,
+                         help="Auto-refresh seconds embedded in the HTML page (0 = off, default 300)")
+    p_sched.add_argument("--python", default="",
+                         help="Python interpreter used by scheduled jobs (default: current interpreter)")
+    p_sched.add_argument("--dry-run", action="store_true",
+                         help="Print the generated schedule without installing it")
 
     args = parser.parse_args(argv)
     try:
@@ -2456,10 +3109,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         if args.format == "json":
             text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        elif args.format == "html":
+            text = render_brief_html(data, refresh=args.refresh)
         else:
             text = render_brief_md(data)
-        if args.output:
-            out_path = os.path.expanduser(args.output)
+        out_path = args.output
+        if not out_path and args.output_dir:
+            out_dir = os.path.expanduser(args.output_dir)
+            if args.format == "html":
+                out_path = os.path.join(out_dir, "index.html")
+            else:
+                ext = "json" if args.format == "json" else "md"
+                out_path = os.path.join(out_dir, f"social-hot-每日简报-{data['date']}.{ext}")
+        if out_path:
+            out_path = os.path.expanduser(out_path)
             parent = os.path.dirname(os.path.abspath(out_path))
             try:
                 os.makedirs(parent, exist_ok=True)
@@ -2471,6 +3134,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"[social-hot] wrote brief to {out_path}", file=sys.stderr)
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
         return 0
+
+    if args.cmd == "schedule":
+        rc, text = run_schedule(
+            args.action,
+            skill_dir=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            snap_dir=args.snap_dir, brief_dir=args.brief_dir, log_path=args.log,
+            times=args.times, brief_time=args.brief_time, limit=args.limit, keep=args.keep,
+            top=args.top, refresh=args.refresh, backend=args.backend, python=args.python,
+            dry_run=args.dry_run,
+        )
+        (sys.stdout if rc == 0 else sys.stderr).write(text)
+        return rc
 
     if args.cmd == "fetch":
         target = args.platform.strip().lower()

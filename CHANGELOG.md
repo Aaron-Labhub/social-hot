@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0 (2026-12-22)
+
+- Added `brief --format html [--output-dir DIR] [--refresh N]`: renders the daily brief as a self-contained, regenerable HTML page (`DIR/index.html`, inline CSS, light/dark themes, all dynamic text HTML-escaped, non-http(s) URLs never become `href`); the same file is overwritten on every run so it can serve as an always-current dashboard; `--refresh N` embeds a meta refresh
+- Added `brief --output-dir DIR`: html writes `index.html`, markdown/json write `DIR/social-hot-每日简报-<date>.md/.json`
+- Added built-in scheduling via `schedule install|status|uninstall`: writes OS-level jobs (launchd user agents `com.social-hot.collect` / `com.social-hot.brief` on macOS, crontab marker block elsewhere) that fetch snapshots and regenerate the HTML page at 09:00/14:00/21:00 plus a 21:05 brief refresh; options `--times`, `--brief-time`, `--snap-dir`, `--brief-dir`, `--log`, `--limit`, `--keep`, `--top`, `--refresh`, `--python`, `--backend`, `--dry-run`; launchd loading is verified via `launchctl print` and fails loudly with a manual bootstrap hint when the caller environment blocks `launchctl`
+- No external automation platform is required; scheduling lives inside the skill itself
+- Tests: 88 offline tests (HTML rendering/escaping, brief output dirs, schedule spec/cron block/launchd plists/CLI dry-run)
+- Docs: README / SKILL.md updated
+
 ## 0.5.0 (2026-12-21)
 
 - Added `trend --dir DIR [--platform slug|all] [--window N] [--top N] [--min-streak N] [--as-of YYYY-MM-DD]`: snapshot-based trend analysis with persistent streaks (consecutive appearances ending at the latest snapshot), heat growth (numeric heat delta/percent within the same platform and item, falling back to rank gain when heat is unavailable or flat) and cross-platform diffusion order (earliest appearance per platform for topics seen on ≥2 platforms)

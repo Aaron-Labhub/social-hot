@@ -1114,6 +1114,168 @@ class LiveProbeTests(unittest.TestCase):
             hot._request_once = original
 
 
+class BriefHtmlTests(_SnapshotFactoryMixin, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-html-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        danger = {"rank": 2, "title": '<b>危险</b> & "引号"', "url": "javascript:alert(1)",
+                  "heat": 500, "heat_label": None}
+        self.write_snapshot("bilibili", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            hot.item(1, "话题A", "https://example.com/a", heat=1000), danger,
+        ])
+        self.write_snapshot("bilibili", "20261219T100000000000", "2026-12-19T10:00:00+08:00", [
+            hot.item(1, "话题A", "https://example.com/a", heat=2000),
+            dict(danger, heat=600),
+            hot.item(3, "话题B", "https://example.com/b", heat=300),
+        ])
+        self.write_snapshot("weibo", "20261219T093000000000", "2026-12-19T09:30:00+08:00", [
+            hot.item(1, "话题A", "https://example.com/w", heat=9000),
+        ])
+
+    def test_render_brief_html_escapes_and_refreshes(self):
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3)
+        html_text = hot.render_brief_html(data, refresh=60)
+        self.assertTrue(html_text.startswith("<!DOCTYPE html>"))
+        self.assertIn('<meta http-equiv="refresh" content="60">', html_text)
+        self.assertIn("<title>每日热点简报 · 2026-12-19</title>", html_text)
+        self.assertIn("&lt;b&gt;危险&lt;/b&gt; &amp; &quot;引号&quot;", html_text)
+        self.assertNotIn("<b>危险</b>", html_text)
+        self.assertNotIn('href="javascript:', html_text)
+        self.assertIn('href="https://example.com/a"', html_text)
+        self.assertIn('id="topics"', html_text)
+        self.assertIn("热度 +100.0%", html_text)
+        self.assertIn("跨平台热议话题", html_text)
+        self.assertNotIn('http-equiv="refresh"', hot.render_brief_html(data))
+
+    def test_brief_cli_html_output_dir(self):
+        out_dir = os.path.join(self.tmp, "web")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            rc = hot.main(["brief", "--dir", self.tmp, "--date", "2026-12-19", "--top", "3",
+                           "--format", "html", "--output-dir", out_dir, "--refresh", "120"])
+        self.assertEqual(rc, 0)
+        page = os.path.join(out_dir, "index.html")
+        self.assertTrue(os.path.exists(page))
+        with open(page, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertEqual(content, buf.getvalue())
+        self.assertIn('<meta http-equiv="refresh" content="120">', content)
+        self.assertIn("每日热点简报 · 2026-12-19", content)
+
+    def test_brief_cli_markdown_output_dir(self):
+        out_dir = os.path.join(self.tmp, "md")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = hot.main(["brief", "--dir", self.tmp, "--date", "2026-12-19",
+                           "--format", "markdown", "--output-dir", out_dir])
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(os.path.join(out_dir, "social-hot-每日简报-2026-12-19.md")))
+
+
+class ScheduleTests(unittest.TestCase):
+    def _spec(self):
+        tmp = tempfile.mkdtemp(prefix="social-hot-sched-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        return hot.build_schedule_spec(
+            skill_dir=tmp + "/skill", snap_dir=tmp + "/snap", brief_dir=tmp + "/web",
+            times="09:00,14:00,21:00", brief_time="21:05", limit=10, keep=90, top=5,
+            refresh=300, python="/usr/bin/python3",
+        )
+
+    def test_parse_times(self):
+        self.assertEqual(hot._parse_times("09:00,14:00,21:00"), [(9, 0), (14, 0), (21, 0)])
+        self.assertEqual(hot._parse_times("21:05, 09:00, 09:00"), [(9, 0), (21, 5)])
+        for bad in ("", "9", "25:00", "09:61", "abc"):
+            with self.assertRaises(ValueError):
+                hot._parse_times(bad)
+
+    def test_build_schedule_spec(self):
+        spec = self._spec()
+        self.assertEqual(spec["fetch_times"], [(9, 0), (14, 0), (21, 0)])
+        self.assertEqual(spec["brief_time"], (21, 5))
+        self.assertIn("fetch", spec["fetch_cmd"])
+        self.assertIn("--keep", spec["fetch_cmd"])
+        self.assertIn("90", spec["fetch_cmd"])
+        self.assertIn("--format", spec["brief_cmd"])
+        self.assertIn("html", spec["brief_cmd"])
+        self.assertIn("--output-dir", spec["brief_cmd"])
+        self.assertIn("--refresh", spec["brief_cmd"])
+        self.assertTrue(spec["page"].endswith(os.path.join("web", "index.html")))
+        self.assertTrue(spec["log"].endswith("social-hot-schedule.log"))
+        no_brief = hot.build_schedule_spec(
+            skill_dir=spec["skill_dir"], snap_dir=spec["snap_dir"], brief_dir=spec["brief_dir"],
+            brief_time="", python="/usr/bin/python3")
+        self.assertIsNone(no_brief["brief_time"])
+
+    def test_cron_block_and_strip(self):
+        spec = self._spec()
+        block = hot.cron_block(spec)
+        self.assertIn("# >>> social-hot schedule >>>", block)
+        self.assertIn("0 9,14,21 * * * ", block)
+        self.assertIn("5 21 * * * ", block)
+        self.assertEqual(block.count("--format html"), 2)
+        existing = "MAILTO=me@example.com\n0 1 * * * echo keep\n\n" + block + "\n"
+        kept = hot._strip_cron_block(existing)
+        self.assertIn("MAILTO=me@example.com", kept)
+        self.assertIn("0 1 * * * echo keep", kept)
+        self.assertNotIn("social-hot schedule", kept)
+        self.assertNotIn("scripts/hot.py", kept)
+        grouped = hot.cron_block(hot.build_schedule_spec(
+            skill_dir=spec["skill_dir"], snap_dir=spec["snap_dir"], brief_dir=spec["brief_dir"],
+            times="09:15,14:30,21:15", brief_time="21:45", python="/usr/bin/python3"))
+        self.assertIn("15 9,21 * * * ", grouped)
+        self.assertIn("30 14 * * * ", grouped)
+        self.assertIn("45 21 * * * ", grouped)
+
+    def test_launchd_plists(self):
+        import plistlib
+        spec = self._spec()
+        plists = hot.launchd_plists(spec)
+        self.assertEqual(set(plists), {"collect", "brief"})
+        collect = plists["collect"]
+        self.assertEqual(collect["Label"], "com.social-hot.collect")
+        self.assertEqual(collect["StartCalendarInterval"],
+                         [{"Hour": 9, "Minute": 0}, {"Hour": 14, "Minute": 0}, {"Hour": 21, "Minute": 0}])
+        self.assertEqual(collect["ProgramArguments"][:2], ["/bin/sh", "-c"])
+        self.assertIn("brief", collect["ProgramArguments"][2])
+        self.assertIn("--format html", collect["ProgramArguments"][2])
+        brief = plists["brief"]
+        self.assertEqual(brief["Label"], "com.social-hot.brief")
+        self.assertEqual(brief["StartCalendarInterval"], [{"Hour": 21, "Minute": 5}])
+        self.assertNotIn("fetch", brief["ProgramArguments"][2])
+        parsed = plistlib.loads(plistlib.dumps(collect))
+        self.assertEqual(parsed["Label"], "com.social-hot.collect")
+        self.assertEqual(parsed["RunAtLoad"], False)
+
+    def test_schedule_cli_dry_run(self):
+        tmp = tempfile.mkdtemp(prefix="social-hot-sched-cli-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        base = ["schedule", "install", "--snap-dir", tmp + "/snap", "--brief-dir", tmp + "/web",
+                "--times", "09:00,14:00,21:00", "--brief-time", "21:05", "--dry-run"]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(base + ["--backend", "cron"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("backend: cron (dry-run)", out)
+        self.assertIn("0 9,14,21 * * *", out)
+        self.assertIn("5 21 * * *", out)
+        self.assertIn("index.html", out)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(base + ["--backend", "launchd"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("backend: launchd (dry-run)", out)
+        self.assertIn("com.social-hot.collect", out)
+        self.assertIn("com.social-hot.brief", out)
+        self.assertIn("StartCalendarInterval", out)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = hot.main(["schedule", "install", "--backend", "cron", "--times", "25:00", "--dry-run"])
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid time", err.getvalue())
+
+
 class PackagingTests(unittest.TestCase):
     def test_pyproject_version_matches(self):
         try:
