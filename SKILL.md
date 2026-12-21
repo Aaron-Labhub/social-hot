@@ -1,6 +1,6 @@
 ---
 name: social-hot
-description: 抓取 12 个社媒平台的公开热榜 / 热门话题（B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads），输出带排名、链接、热度的 Markdown 或 JSON，支持跨平台话题聚类、快照变化对比与连通性实测。当用户要"看热榜""今日热点""各平台热门话题""什么新上榜了""trending""热榜抓不到/哪个平台挂了"时使用。
+description: 抓取 12 个社媒平台的公开热榜 / 热门话题（B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads），输出带排名、链接、热度的 Markdown 或 JSON，支持跨平台话题聚类、快照变化对比、趋势分析（持续在榜、热度增速、扩散顺序）、每日热点简报与连通性实测。当用户要"看热榜""今日热点""各平台热门话题""什么新上榜了""哪些话题持续在榜/升温/扩散""生成每日热点简报""trending""热榜抓不到/哪个平台挂了"时使用。
 ---
 
 # social-hot
@@ -38,6 +38,14 @@ python3 -IB scripts/hot.py fetch all --limit 10 --save-dir snapshots --keep 10
 python3 -IB scripts/hot.py diff --dir snapshots --platform all --format markdown
 python3 -IB scripts/hot.py diff --dir snapshots --compare-to first   # 首次快照 → 最新
 python3 -IB scripts/hot.py prune --dir snapshots --keep 10           # 单独清理旧快照
+
+# 趋势分析：持续在榜（连续轮次）、热度增速（热度值或排名）、跨平台扩散顺序
+python3 -IB scripts/hot.py trend --dir snapshots --top 5
+python3 -IB scripts/hot.py trend --dir snapshots --platform bilibili --window 10 --format json
+
+# 每日热点简报（Markdown 模板，可指定日期/输出文件）
+python3 -IB scripts/hot.py brief --dir snapshots --top 5
+python3 -IB scripts/hot.py brief --dir snapshots --date 2026-12-19 --output brief-20261219.md
 ```
 
 常用参数：
@@ -53,9 +61,13 @@ python3 -IB scripts/hot.py prune --dir snapshots --keep 10           # 单独清
 - `--keep N`：配合 `--save-dir`，每平台只保留最新 N 份快照（默认 0 全部保留）
 - `--format markdown|json`
 
-`diff` 子命令：`--dir DIR`（必填）、`--platform SLUG|all`（默认 `all`）、`--compare-to prev|first`（默认 `prev`）、`--format`。每个平台的状态：`ok` 有对比、`baseline` 仅 1 份快照、`no_snapshot` 无快照、`error` 快照不可读。
+`diff` 子命令：`--dir DIR`（必填）、`--platform SLUG|all`（默认 `all`）、`--compare-to prev|first`（默认 `prev`）、`--as-of YYYY-MM-DD`（可选）、`--format`。每个平台的状态：`ok` 有对比、`baseline` 仅 1 份快照、`no_snapshot` 无快照、`error` 快照不可读。
 
-`doctor --live`：`--platform slug[,slug...]|all`（默认 `all`）、`--timeout 10`、`--format`。
+`trend` 子命令：`--dir DIR`（必填）、`--platform SLUG|all`、`--window N`（每平台最多取最近 N 份快照，默认 20，0 为全部）、`--top N`（每个列表最多 N 条，默认 5，0 为全部）、`--min-streak N`（持续在榜最少连续轮次，默认 2）、`--as-of YYYY-MM-DD`、`--format`。
+
+`brief` 子命令：`--dir DIR`（必填）、`--date YYYY-MM-DD`（默认取目录中最新有快照的日期）、`--platform SLUG|all`、`--top N`（默认 5）、`--title TEXT`、`--output FILE`、`--format`。
+
+`doctor --live`：`--platform slug[,slug...]|all`（默认 `all`）、`--timeout 10`、`--format`。live 探测为单次请求、不重试，且严格按 `--timeout` 生效（小红书不再强制 25s 下限）。
 
 ## 平台与路径
 
@@ -82,6 +94,8 @@ python3 -IB scripts/hot.py prune --dir snapshots --keep 10           # 单独清
 4. 抖音/微博/快手榜单可能含置顶或推广位导致 `platform_rank` 重复，展示时按 `rank`（顺序位次）展示。
 5. X 为美国区趋势；微信公众号为精选文章流，均需在结论中注明。
 6. **跨平台热议话题**是启发式聚类：共享任一 `#话题#` 标签、共享 ≥2 个词元且包含度 ≥0.5、共享 1 个 ≥5 字符英文强词元且包含度 ≥0.6，或一方仅为 2 字中文词（如「考研」）时归组。只列 ≥2 个平台的组，每组可含同平台多条；可能有少量误合并或漏合并，引用前核对原始标题。
-7. **变化对比**（`diff`）比较快照目录中每个平台的成功快照：默认最近两份，`--compare-to first` 为首次与最新；首次运行只有基线，不产出新上榜/掉榜。`--keep` / `prune` 只清理符合时间戳命名的快照文件。
-8. 抓取失败需要排查时，先跑 `doctor --live` 看是网络（`network_error`/`timeout`）、风控（`http_403`/`http_429`）还是缺凭据（`missing_token`），再决定是否使用 `--proxy` 分流或提示用户配置 Key/Token。
-9. 付费/商业使用前请自行确认各平台数据条款。
+7. **变化对比**（`diff`）比较快照目录中每个平台的成功快照：默认最近两份，`--compare-to first` 为首次与最新，`--as-of` 限定截止日期；首次运行只有基线，不产出新上榜/掉榜。`--keep` / `prune` 只清理符合时间戳命名的快照文件。
+8. **趋势分析**（`trend`）只基于快照历史：至少 2 份快照才计算「持续在榜」（连续在榜轮次 `streak`）与「热度增速」（`basis="heat"` 为同条目数值热度涨幅，无热度值或热度未涨时 `basis="rank"` 按排名上升）；「跨平台扩散顺序」按各平台首次出现快照时间排序，跨度为最晚与最早之差。`--window` 截断后指标只在窗口内计算；标题大幅改动会被当作新条目。引用时保留原始标题、排名与链接，不要跨平台比较热度数值。
+9. **每日热点简报**（`brief`）不含实时抓取，只汇总当日快照：跨平台热议、较上一份快照的新上榜/掉榜/排名变化、趋势亮点（扩散顺序/持续在榜/热度增速）、各平台 Top N；当日无快照的平台列在「数据说明」。需要最新简报时先 `fetch all --save-dir snapshots --keep 30` 再 `brief --dir snapshots`。
+10. 抓取失败需要排查时，先跑 `doctor --live` 看是网络（`network_error`/`timeout`）、风控（`http_403`/`http_429`）还是缺凭据（`missing_token`），再决定是否使用 `--proxy` 分流或提示用户配置 Key/Token。
+11. 付费/商业使用前请自行确认各平台数据条款。

@@ -789,6 +789,331 @@ class SnapshotGovernanceTests(unittest.TestCase):
         self.assertEqual(data["removed_count"], 1)
 
 
+class _SnapshotFactoryMixin:
+    """Write snapshots with explicit timestamps (for trend / brief tests)."""
+
+    def write_snapshot(self, slug, stamp, iso, items):
+        folder = os.path.join(self.tmp, slug)
+        os.makedirs(folder, exist_ok=True)
+        record = {
+            "platform": slug, "name": hot.PLATFORM_NAMES.get(slug, slug), "status": "ok",
+            "backend": "mock", "retrieved_at": iso, "snapshot_at": iso, "region": None,
+            "count": len(items), "items": items, "error": None, "error_code": None,
+        }
+        path = os.path.join(folder, f"{stamp}.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, ensure_ascii=False)
+        return path
+
+
+class TrendTests(_SnapshotFactoryMixin, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-trend-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _it(self, rank, title, heat=None):
+        return hot.item(rank, title, f"https://example.com/{rank}", heat=heat)
+
+    def _three_rounds(self, slug="bilibili"):
+        self.write_snapshot(slug, "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            self._it(3, "话题A", 1000), self._it(5, "话题B", 500)])
+        self.write_snapshot(slug, "20261219T100000000000", "2026-12-19T10:00:00+08:00", [
+            self._it(2, "话题A", 1500), self._it(4, "话题B", 500), self._it(6, "话题C", 100)])
+        self.write_snapshot(slug, "20261219T110000000000", "2026-12-19T11:00:00+08:00", [
+            self._it(1, "话题A", 2000), self._it(3, "话题B", 500),
+            self._it(7, "话题C", 100), self._it(8, "话题D", 100)])
+
+    def test_persistence_and_heat_growth(self):
+        self._three_rounds()
+        row = hot.trend_platform(self.tmp, "bilibili", top=10)
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["snapshot_count"], 3)
+        self.assertEqual(row["persistent_total"], 3)
+        self.assertEqual([p["title"] for p in row["persistent"]], ["话题A", "话题B", "话题C"])
+        first = row["persistent"][0]
+        self.assertEqual(first["streak"], 3)
+        self.assertEqual(first["appearances"], 3)
+        self.assertEqual(first["snapshots_total"], 3)
+        self.assertEqual(first["rank"], 1)
+        self.assertEqual(first["rank_delta"], 2)
+        self.assertEqual(first["first_seen"], "2026-12-19T09:00:00+08:00")
+        self.assertEqual(row["persistent"][2]["streak"], 2)
+
+        self.assertEqual(row["rising_total"], 2)
+        heat_rise = row["rising"][0]
+        self.assertEqual(heat_rise["title"], "话题A")
+        self.assertEqual(heat_rise["basis"], "heat")
+        self.assertEqual(heat_rise["heat_growth_pct"], 100.0)
+        self.assertEqual((heat_rise["first_heat"], heat_rise["heat"]), (1000, 2000))
+        self.assertEqual(heat_rise["heat_delta"], 1000)
+        self.assertEqual(heat_rise["span_minutes"], 120)
+        rank_rise = row["rising"][1]
+        self.assertEqual(rank_rise["title"], "话题B")
+        self.assertEqual(rank_rise["basis"], "rank")
+        self.assertEqual(rank_rise["rank_delta"], 2)
+        self.assertEqual((rank_rise["first_rank"], rank_rise["rank"]), (5, 3))
+
+        limited = hot.trend_platform(self.tmp, "bilibili", top=1)
+        self.assertEqual(limited["persistent_total"], 3)
+        self.assertEqual(limited["rising_total"], 2)
+        self.assertEqual(len(limited["persistent"]), 1)
+        self.assertEqual(len(limited["rising"]), 1)
+
+    def test_baseline_and_no_snapshot(self):
+        empty = hot.trend_platform(self.tmp, "weibo")
+        self.assertEqual(empty["status"], "no_snapshot")
+        self._three_rounds("bilibili")
+        folder = os.path.join(self.tmp, "bilibili")
+        for name in sorted(os.listdir(folder))[:-1]:
+            os.remove(os.path.join(folder, name))
+        one = hot.trend_platform(self.tmp, "bilibili")
+        self.assertEqual(one["status"], "baseline")
+        self.assertEqual((one["persistent"], one["rising"]), ([], []))
+        data = hot.trend_snapshots(self.tmp, ["bilibili", "weibo"], top=3)
+        self.assertEqual(data["summary"]["platforms_with_trend"], 0)
+        md = hot.render_trend_md(data)
+        self.assertIn("仅 1 份快照", md)
+        self.assertIn("无快照", md)
+
+    def test_window_and_as_of(self):
+        self._three_rounds()
+        self.write_snapshot("bilibili", "20261220T090000000000", "2026-12-20T09:00:00+08:00", [
+            self._it(1, "话题A", 4000), self._it(2, "话题E", 300)])
+        win = hot.trend_platform(self.tmp, "bilibili", window=2)
+        self.assertEqual(win["snapshot_count"], 2)
+        self.assertEqual(win["first_at"], "2026-12-19T11:00:00+08:00")
+        a = [p for p in win["persistent"] if p["title"] == "话题A"][0]
+        self.assertEqual(a["streak"], 2)
+        self.assertEqual(a["appearances"], 2)
+
+        cutoff = hot.trend_platform(self.tmp, "bilibili", as_of="2026-12-19")
+        self.assertEqual(cutoff["snapshot_count"], 3)
+        self.assertEqual(cutoff["last_at"], "2026-12-19T11:00:00+08:00")
+        self.assertNotIn("话题E", [p["title"] for p in cutoff["persistent"]])
+
+        data = hot.trend_snapshots(self.tmp, ["bilibili"], as_of="2026-12-19", top=5)
+        self.assertEqual(data["as_of"], "2026-12-19")
+        with self.assertRaises(ValueError):
+            hot.trend_snapshots(self.tmp, ["bilibili"], as_of="2026-13-40")
+
+    def test_diffusion_order(self):
+        self.write_snapshot("weibo", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            self._it(1, "某品牌发布新机", 100000)])
+        self.write_snapshot("zhihu", "20261219T103000000000", "2026-12-19T10:30:00+08:00", [
+            self._it(2, "如何评价某品牌发布新机？", 50000)])
+        self.write_snapshot("douyin", "20261219T110000000000", "2026-12-19T11:00:00+08:00", [
+            self._it(3, "某品牌发布新机", 9000)])
+        self.write_snapshot("bilibili", "20261219T093000000000", "2026-12-19T09:30:00+08:00", [
+            self._it(1, "完全无关的视频标题", 100)])
+        diffusion = hot.topic_diffusion(self.tmp)
+        self.assertEqual(len(diffusion), 1)
+        topic = diffusion[0]
+        self.assertEqual(topic["platform_count"], 3)
+        self.assertEqual(topic["platforms"], ["weibo", "zhihu", "douyin"])
+        self.assertEqual(topic["span_minutes"], 120)
+        self.assertEqual([o["first_seen"] for o in topic["order"]],
+                         ["2026-12-19T09:00:00+08:00", "2026-12-19T10:30:00+08:00", "2026-12-19T11:00:00+08:00"])
+        self.assertEqual([o["rank"] for o in topic["order"]], [1, 2, 3])
+
+        data = hot.trend_snapshots(self.tmp, top=3)
+        self.assertEqual(data["summary"]["diffusion_topics"], 1)
+        md = hot.render_trend_md(data)
+        self.assertIn("跨平台扩散顺序", md)
+        self.assertIn("跨 120 分钟", md)
+        self.assertIn("微博 #1", md)
+
+    def test_trend_cli(self):
+        self._three_rounds()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["trend", "--dir", self.tmp, "--platform", "bilibili", "--format", "json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["summary"]["platforms_with_trend"], 1)
+        self.assertEqual(data["platforms"][0]["persistent_total"], 3)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["trend", "--dir", self.tmp, "--platform", "bilibili"])
+        self.assertEqual(rc, 0)
+        self.assertIn("# 热榜趋势分析", buf.getvalue())
+        self.assertIn("持续在榜", buf.getvalue())
+        self.assertIn("热度 +100.0%", buf.getvalue())
+
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc = hot.main(["trend", "--dir", self.tmp, "--platform", "weibo"])
+        self.assertEqual(rc, 2)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = hot.main(["trend", "--dir", self.tmp, "--as-of", "bad-date"])
+        self.assertEqual(rc, 2)
+
+
+class BriefTests(_SnapshotFactoryMixin, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-brief-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self._build()
+
+    def _it(self, rank, title, heat=None):
+        return hot.item(rank, title, f"https://example.com/{rank}", heat=heat)
+
+    def _build(self):
+        self.write_snapshot("bilibili", "20261218T100000000000", "2026-12-18T10:00:00+08:00", [
+            self._it(1, "话题A", 1000), self._it(2, "话题B", 800)])
+        self.write_snapshot("bilibili", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            self._it(1, "话题A", 1500), self._it(2, "话题C", 600)])
+        self.write_snapshot("bilibili", "20261219T100000000000", "2026-12-19T10:00:00+08:00", [
+            self._it(1, "话题A", 2000), self._it(2, "话题C", 700), self._it(3, "话题D", 400)])
+        self.write_snapshot("weibo", "20261219T093000000000", "2026-12-19T09:30:00+08:00", [
+            self._it(1, "某品牌发布新机", 100000)])
+        self.write_snapshot("zhihu", "20261219T100000000000", "2026-12-19T10:00:00+08:00", [
+            self._it(2, "如何评价某品牌发布新机？", 50000)])
+
+    def test_brief_snapshot_data(self):
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3)
+        self.assertEqual(data["date"], "2026-12-19")
+        self.assertEqual(data["title"], "每日热点简报 · 2026-12-19")
+        s = data["summary"]
+        self.assertEqual(s["platforms_total"], 12)
+        self.assertEqual(s["platforms_included"], 3)
+        self.assertEqual(s["platforms_missing"], 9)
+        self.assertEqual(s["items_total"], 5)
+        self.assertEqual(s["cross_platform_topics"], 1)
+        self.assertEqual(s["new_items"], 1)
+        self.assertEqual(s["dropped_items"], 0)
+        self.assertEqual(s["persistent_items"], 2)
+        self.assertEqual(s["rising_items"], 2)
+        self.assertEqual(s["diffusion_topics"], 1)
+        self.assertEqual(data["cross_platform"][0]["platform_count"], 2)
+        self.assertEqual(data["platforms"][0]["items"][-1]["title"], "话题D")
+        missing = {m["platform"] for m in data["missing"]}
+        self.assertIn("tiktok", missing)
+        self.assertNotIn("bilibili", missing)
+
+    def test_brief_default_date_and_errors(self):
+        data = hot.brief_snapshots(self.tmp, top=2)
+        self.assertEqual(data["date"], "2026-12-19")
+        with self.assertRaises(ValueError):
+            hot.brief_snapshots(self.tmp, date="2026-12-01")
+        with self.assertRaises(ValueError):
+            hot.brief_snapshots(self.tmp, date="not-a-date")
+        empty = tempfile.mkdtemp(prefix="social-hot-empty-")
+        self.addCleanup(shutil.rmtree, empty, ignore_errors=True)
+        with self.assertRaises(ValueError):
+            hot.brief_snapshots(empty)
+
+    def test_brief_markdown_sections(self):
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3)
+        md = hot.render_brief_md(data)
+        for heading in ["## 一、跨平台热议话题", "## 二、新上榜与排名变化", "## 三、趋势亮点",
+                        "### 跨平台扩散顺序", "### 持续在榜", "### 热度增速",
+                        "## 四、各平台 Top 3", "## 五、数据说明"]:
+            self.assertIn(heading, md)
+        self.assertIn("新上榜 #3 话题D", md)
+        self.assertIn("热度 +100.0%", md)
+        self.assertIn("跨 30 分钟", md)
+        self.assertIn("当日无快照平台", md)
+        self.assertIn("TikTok", md)
+
+    def test_brief_cli_json_and_output(self):
+        out_path = os.path.join(self.tmp, "out", "brief.md")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            rc = hot.main(["brief", "--dir", self.tmp, "--date", "2026-12-19", "--top", "3",
+                           "--output", out_path])
+        self.assertEqual(rc, 0)
+        self.assertIn("# 每日热点简报 · 2026-12-19", buf.getvalue())
+        with open(out_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), buf.getvalue())
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["brief", "--dir", self.tmp, "--date", "2026-12-19",
+                           "--platform", "bilibili", "--format", "json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["summary"]["platforms_total"], 1)
+        self.assertEqual(data["summary"]["platforms_included"], 1)
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = hot.main(["brief", "--dir", self.tmp, "--date", "2026-12-01"])
+        self.assertEqual(rc, 2)
+        self.assertIn("no snapshots", err.getvalue())
+
+
+class LiveProbeTests(unittest.TestCase):
+    def test_doctor_live_sets_and_clears_live_probe(self):
+        from unittest.mock import patch
+        original = dict(hot.ADAPTERS)
+        seen = []
+
+        def adapter(limit, region, timeout):
+            seen.append(getattr(hot._TLS, "live_probe", False))
+            return [hot.item(1, "topic", "https://example.com", heat=10)], "mock_live"
+
+        try:
+            hot.ADAPTERS.clear()
+            hot.ADAPTERS["bilibili"] = adapter
+            with patch.object(hot, "doctor_payload", return_value={"platforms": [
+                {"platform": "bilibili", "ready": True, "mode": "free"}]}):
+                data = hot.doctor_live(timeout=1, platforms=["bilibili"])
+            self.assertEqual(seen, [True])
+            self.assertFalse(getattr(hot._TLS, "live_probe", False))
+            self.assertEqual(data["platforms"][0]["status"], "ok")
+        finally:
+            hot._TLS.live_probe = False
+            hot.ADAPTERS.clear()
+            hot.ADAPTERS.update(original)
+
+    def test_xiaohongshu_timeout_floor_disabled_in_live_probe(self):
+        captured = {}
+        html_text = 'x window.__INITIAL_STATE__={"trends":{"keywords":[{"query":"测试话题","searchUv":1000}]}} tail'
+
+        def fake_http_text(url, headers=None, timeout=15.0):
+            captured["timeout"] = timeout
+            return html_text
+
+        original = hot.http_text
+        hot.http_text = fake_http_text
+        try:
+            hot._TLS.live_probe = True
+            items, _backend = hot.hot_xiaohongshu(1, "US", 4.0)
+            self.assertEqual(captured["timeout"], 4.0)
+            self.assertEqual(items[0]["title"], "测试话题")
+            hot._TLS.live_probe = False
+            hot.hot_xiaohongshu(1, "US", 4.0)
+            self.assertEqual(captured["timeout"], 25.0)
+        finally:
+            hot._TLS.live_probe = False
+            hot.http_text = original
+
+    def test_http_request_no_retry_in_live_probe(self):
+        calls = []
+        original = hot._request_once
+
+        def fake_once(method, url, headers, body, timeout):
+            calls.append(url)
+            raise urllib.error.URLError("boom")
+
+        hot._request_once = fake_once
+        try:
+            hot._TLS.live_probe = True
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.http_request("GET", "https://example.com", timeout=1)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(ctx.exception.code, "network_error")
+            calls.clear()
+            hot._TLS.live_probe = False
+            with self.assertRaises(hot.FetchError):
+                hot.http_request("GET", "https://example.com", timeout=1)
+            self.assertEqual(len(calls), 2)
+        finally:
+            hot._TLS.live_probe = False
+            hot._request_once = original
+
+
 class PackagingTests(unittest.TestCase):
     def test_pyproject_version_matches(self):
         try:

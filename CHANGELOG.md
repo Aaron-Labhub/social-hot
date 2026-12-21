@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0 (2026-12-21)
+
+- Added `trend --dir DIR [--platform slug|all] [--window N] [--top N] [--min-streak N] [--as-of YYYY-MM-DD]`: snapshot-based trend analysis with persistent streaks (consecutive appearances ending at the latest snapshot), heat growth (numeric heat delta/percent within the same platform and item, falling back to rank gain when heat is unavailable or flat) and cross-platform diffusion order (earliest appearance per platform for topics seen on ≥2 platforms)
+- Added `brief --dir DIR [--date YYYY-MM-DD] [--platform slug|all] [--top N] [--title TEXT] [--output FILE]`: renders a daily Markdown brief (cross-platform topics, new/dropped/moved vs previous snapshot, diffusion order, persistent items, heat risers, per-platform Top N, data notes) from the latest snapshot of each platform on that date; JSON output also available
+- Added `--as-of YYYY-MM-DD` to `diff` and trend/brief internals so comparisons can be cut off at a given date (snapshot filename dates, UTC+8)
+- `doctor --live`: probes are now single attempts with a strict `--timeout` (no retry/backoff, no 25s floor for Xiaohongshu), so slow platforms no longer stall the run
+- Fixed: `item()` drops heat labels that rendered a missing value as text (e.g. "热度 None")
+- CI: Python 3.9 pinned to ubuntu-24.04 (no 3.9 build for ubuntu-26.04), actions upgraded to checkout@v7 / setup-python@v7
+- Tests: 80 offline tests (trend persistence/heat growth/diffusion, window & as-of, brief data & Markdown, CLI, live-probe policy)
+- Docs: README / SKILL.md updated
+
 ## 0.4.0 (2026-12-19)
 
 - Structured error codes: failed results now carry `error_code` (`http_403`, `http_429`, `network_error`, `timeout`, `non_json`, `parse_error`, `empty_result`, `api_error`, `auth_error`, `missing_token`, `sources_exhausted`, `unexpected_error`)

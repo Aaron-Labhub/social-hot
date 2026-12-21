@@ -17,8 +17,10 @@
 - **结构化错误码**：失败结果带 `error_code`（`http_403` / `http_429` / `network_error` / `timeout` / `missing_token` / `parse_error` 等），便于区分网络问题与接口改版
 - **跨平台话题聚类**：`fetch all` 自动把同一话题在多平台同时上榜的条目归为一组（支持 `#话题#` 标签、短词合并、同平台多条）
 - **快照与变化对比**：`--save-dir` 保存每次抓取，`--keep N` 自动保留最新 N 份；`diff` 对比相邻两次或首次→最新，列出新上榜 / 掉榜 / 排名变化
+- **趋势分析**：`trend` 基于多份快照计算持续在榜（连续在榜轮次）、热度增速（热度值变化百分比，无热度值时按排名上升）、跨平台扩散顺序（同一话题在各平台首次出现的时间先后）
+- **每日热点简报**：`brief` 从快照目录生成 Markdown 日报模板（跨平台热议、新上榜/掉榜/排名变化、趋势亮点、各平台 Top N、数据说明），支持 `--date` 指定日期、`--output` 落盘
 - **可控网络**：默认直连（忽略环境变量代理）；`--proxy` 支持单 URL 或按平台分流规则（如 `intl=代理,cn=direct`）；429 尊重 `Retry-After` 退避
-- **可诊断**：`doctor` 查看凭据与路由就绪状态，`doctor --live` 逐平台真实探测并给出耗时与错误码
+- **可诊断**：`doctor` 查看凭据与路由就绪状态，`doctor --live` 逐平台真实探测并给出耗时与错误码（单次请求、严格超时、不重试）
 
 ## 安装
 
@@ -59,6 +61,14 @@ python3 -IB scripts/hot.py fetch all --limit 10 --save-dir snapshots --keep 10
 python3 -IB scripts/hot.py diff --dir snapshots --platform all --format markdown
 python3 -IB scripts/hot.py diff --dir snapshots --compare-to first   # 首次快照 → 最新
 python3 -IB scripts/hot.py prune --dir snapshots --keep 10           # 单独清理旧快照
+
+# 趋势分析（持续在榜 / 热度增速 / 跨平台扩散顺序）
+python3 -IB scripts/hot.py trend --dir snapshots --top 5
+python3 -IB scripts/hot.py trend --dir snapshots --platform bilibili --window 10 --format json
+
+# 每日热点简报（Markdown 模板，可指定日期与输出文件）
+python3 -IB scripts/hot.py brief --dir snapshots --top 5
+python3 -IB scripts/hot.py brief --dir snapshots --date 2026-12-19 --output brief-20261219.md
 ```
 
 参数：
@@ -83,13 +93,38 @@ python3 -IB scripts/hot.py prune --dir snapshots --keep 10           # 单独清
 | `--dir DIR` | 必填，`--save-dir` 写入的快照目录 |
 | `--platform SLUG` | 平台 slug 或 `all`（默认 `all`） |
 | `--compare-to prev\|first` | `prev`（默认）对比最近两份快照；`first` 对比最早与最新快照 |
+| `--as-of YYYY-MM-DD` | 只使用该日期及之前的快照（可选） |
 | `--format` | `markdown`（默认）或 `json` |
 
 `prune` 子命令：`--dir DIR --keep N [--format json]`，只删除符合时间戳命名规则的快照文件，保留每个平台最新 N 份。
 
-`doctor --live` 参数：`--platform slug[,slug...]|all`（默认 `all`）、`--timeout 10`、`--format markdown|json`。
+`trend` 子命令参数：
 
-退出码：`0` 成功（`diff` 为至少一个平台有基线或对比结果，`doctor --live` 为至少一个平台探测成功）；`2` 该平台失败 / 全部失败 / `diff` 目录无任何快照 / 非法代理规则。
+| 参数 | 说明 |
+|---|---|
+| `--dir DIR` | 必填，快照目录 |
+| `--platform SLUG` | 平台 slug 或 `all`（默认 `all`） |
+| `--window N` | 每个平台最多分析最近 N 份快照（默认 20，`0` 为全部） |
+| `--top N` | 每个列表最多输出 N 条（默认 5，`0` 为全部；`*_total` 字段仍为完整计数） |
+| `--min-streak N` | 「持续在榜」所需的最少连续在榜轮次（默认 2） |
+| `--as-of YYYY-MM-DD` | 只使用该日期及之前的快照（可选） |
+| `--format` | `markdown`（默认）或 `json` |
+
+`brief` 子命令参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--dir DIR` | 必填，快照目录 |
+| `--date YYYY-MM-DD` | 简报日期，取当日各平台最新快照（默认：目录中最新有快照的日期） |
+| `--platform SLUG` | 平台 slug 或 `all`（默认 `all`） |
+| `--top N` | 各平台 Top N 与各榜单条数（默认 5） |
+| `--title TEXT` | 自定义简报标题（默认「每日热点简报 · 日期」） |
+| `--output FILE` | 同时把渲染结果写入文件（Markdown 或 JSON，随 `--format`） |
+| `--format` | `markdown`（默认）或 `json` |
+
+`doctor --live` 参数：`--platform slug[,slug...]|all`（默认 `all`）、`--timeout 10`、`--format markdown|json`。live 探测为单次请求（不重试、无退避），超时严格按 `--timeout` 生效（小红书不再强制 25s 下限），因此慢平台不会拖长整轮探测。
+
+退出码：`0` 成功（`diff` 为至少一个平台有基线或对比结果，`trend` 为至少一个平台有 ≥2 份快照，`brief` 为成功生成，`doctor --live` 为至少一个平台探测成功）；`2` 该平台失败 / 全部失败 / 目录无快照或指定日期无快照 / 非法日期或代理规则。
 
 ## 平台与数据源
 
@@ -208,6 +243,40 @@ export THREADS_ACCESS_TOKEN="..."
 
 `status` 取值：`ok`（有对比）、`baseline`（仅 1 份快照）、`no_snapshot`（无快照）、`error`（快照不可读）。`delta` 为正表示排名上升。
 
+`trend` 输出 `{generated_at, dir, window, as_of, min_streak, top, summary, platforms:[...], diffusion:[...]}`：
+
+```json
+{
+  "summary": {"platforms_total": 12, "platforms_with_trend": 8, "persistent_items": 12,
+              "rising_items": 4, "diffusion_topics": 2},
+  "platforms": [{
+    "platform": "bilibili", "name": "B站", "status": "ok",
+    "snapshot_count": 6, "first_at": "2026-12-19T09:00:00+08:00", "last_at": "2026-12-19T12:00:00+08:00",
+    "persistent_total": 3, "rising_total": 2,
+    "persistent": [{"rank": 1, "title": "……", "url": "https://…", "streak": 4, "appearances": 5,
+                    "snapshots_total": 6, "first_seen": "2026-12-19T10:00:00+08:00",
+                    "last_seen": "2026-12-19T12:00:00+08:00", "rank_delta": 2, "heat": 2000}],
+    "rising": [{"title": "……", "url": "https://…", "basis": "heat", "rank": 1, "first_rank": 3,
+                "rank_delta": 2, "heat": 2000, "first_heat": 1000, "heat_delta": 1000,
+                "heat_growth_pct": 100.0, "span_minutes": 120, "streak": 4, "appearances": 5,
+                "first_seen": "2026-12-19T10:00:00+08:00", "last_seen": "2026-12-19T12:00:00+08:00"}]
+  }],
+  "diffusion": [{
+    "topic": "某品牌发布新机", "platform_count": 3, "platforms": ["weibo", "zhihu", "douyin"],
+    "first_seen": "2026-12-19T09:00:00+08:00", "last_seen": "2026-12-19T11:00:00+08:00", "span_minutes": 120,
+    "order": [{"platform": "weibo", "name": "微博", "first_seen": "2026-12-19T09:00:00+08:00",
+               "rank": 1, "title": "某品牌发布新机", "url": "https://…"}]
+  }]
+}
+```
+
+- `persistent`：最新快照中仍在榜且连续在榜次数 ≥ `min_streak` 的条目（`streak` 为截至最新快照的连续次数，`appearances` 为窗口内出现份数，`rank_delta` 为正表示较连续在榜起点排名上升）。
+- `rising`：最新快照中的上升条目。`basis="heat"` 表示有可比数值热度且热度上涨（`heat_growth_pct`、`first_heat`→`heat`、`span_minutes`）；`basis="rank"` 表示无热度值或热度未涨、按排名上升（`rank_delta`）。`rising_total` / `persistent_total` 为截断前总数。
+- `diffusion`：把窗口内所有快照的条目按同一套聚类规则归组后，取 ≥2 个平台的话题，`order` 为各平台**首次出现**的时间顺序（同平台只取最早一条），`span_minutes` 为最晚与最早首次出现的时间差。
+- 平台 `status`：`ok`（≥2 份快照）、`baseline`（仅 1 份）、`no_snapshot`（无快照）。
+
+`brief` 输出 `{generated_at, title, date, dir, top, summary, missing, cross_platform, changes, trend:{platforms, diffusion}, platforms}`：`platforms` 为当日各平台最新快照，`cross_platform` 为当日跨平台聚类，`changes` 为 `diff` 的每平台结果（截至当日），`trend` 复用 `trend` 的分析结果，`missing` 为当日无快照的平台。
+
 `doctor --live` 输出 `{version, generated_at, timeout, proxy_rules, summary:{total, ok, failed}, platforms:[...]}`，每个平台含 `ready`、`mode`、`status`、`latency_ms`、`count`、`backend`、`error_code`、`error`。
 
 ## 已知限制
@@ -221,7 +290,9 @@ export THREADS_ACCESS_TOKEN="..."
 7. 热榜是实时快照，平台随时可能调整接口；适配器集中在 `scripts/hot.py` 的 `hot_*` 函数，便于单独修复。
 8. **跨平台聚类是启发式**：中文按二元组、英文按单词做词元；以下任一条件归组：共享任一 `#话题#` 标签；共享 ≥2 个词元且包含度 ≥0.5；共享 1 个 ≥5 字符英文强词元且包含度 ≥0.6；或一方仅由该 2 字中文词构成（如「考研」并入「2027考研开考」）。只输出 ≥2 个平台的组；每组可含同平台多条（按平台顺序与排名排序），`platform_count` 按去重平台数计算。短词规则可能带来少量误合并，结论前请人工核对原文。
 9. **快照只保存成功结果**：`--save-dir` 不写入失败平台；`diff` 按标题归一化（忽略大小写、标点、`#`）匹配条目；`--keep N` / `prune` 只删除符合 `YYYYMMDDTHHMMSSffffff.json` 命名规则的文件，不会动目录内其他文件。
-10. **代理与重试**：默认忽略环境变量代理直连；按平台分流规则只对显式配置的 scope 生效。429 与 5xx 会重试一次并尊重 `Retry-After`（上限 8 秒）；403 不重试。小红书 SSR 页较慢，适配器超时下限为 25 秒，最坏情况下 `fetch all` 会等待较久。
+10. **代理与重试**：默认忽略环境变量代理直连；按平台分流规则只对显式配置的 scope 生效。429 与 5xx 会重试一次并尊重 `Retry-After`（上限 8 秒）；403 不重试。小红书 SSR 页较慢，适配器超时下限为 25 秒，最坏情况下 `fetch all` 会等待较久；`doctor --live` 例外：单次请求、不重试，且严格按 `--timeout` 生效。
+11. **趋势分析依赖快照历史**：`trend` / `brief` 只读取 `--save-dir` 保存的成功快照（按文件名时间戳排序）；至少 2 份快照才能计算持续在榜与热度增速，跨平台扩散需要话题在 ≥2 个平台出现。`--window` 截断后 `streak` / `appearances` 只在窗口内计算；`--as-of` / `--date` 按快照文件名的本地日期（UTC+8）过滤。热度增速仅在同平台、同一条目的数值热度之间比较（置顶/无热度值的条目不参与，改按排名上升）；条目跨快照按归一化标题匹配，标题大改会被视为新条目。
+12. **每日简报是模板化汇总**：`brief` 不含实时抓取，内容取决于当日快照覆盖的平台；无快照平台会在「数据说明」列出。`cross_platform` / `diffusion` 均为启发式聚类结果，可能存在误合并或漏合并，引用前请核对原始标题与链接。
 
 ## English
 
@@ -239,15 +310,18 @@ source backend; failed platforms carry a stable `error_code`. `fetch all` also
 returns `cross_platform` clusters (topics trending on two or more platforms,
 hashtag-aware). Use `fetch --save-dir DIR [--keep N]` plus `diff --dir DIR
 [--compare-to first]` to track new, dropped and moved entries; `prune --dir DIR
---keep N` trims old snapshots. `doctor --live` probes every platform with latency
-and error codes. `--proxy` accepts a URL or scope rules such as
+--keep N` trims old snapshots. `trend --dir DIR` adds persistence streaks, heat
+growth and cross-platform diffusion order, and `brief --dir DIR [--date D]
+[--output FILE]` renders a daily Markdown brief. `doctor --live` probes every
+platform with latency and error codes (single attempt, strict timeout).
+`--proxy` accepts a URL or scope rules such as
 `intl=http://127.0.0.1:7890,cn=direct`. Official API credentials are optional for
 YouTube and Reddit, and required for Threads (see `doctor`).
 
 ## 测试
 
 ```bash
-python3 -IB tests/test_offline.py   # 68 项离线单测，不联网（适配器 + 错误码/重试 + 代理规则 + 聚类 + 快照 diff/清理 + CLI + 打包）
+python3 -IB tests/test_offline.py   # 80 项离线单测，不联网（适配器 + 错误码/重试 + 代理规则 + 聚类 + 快照 diff/清理 + 趋势/扩散 + 每日简报 + live 探测策略 + CLI + 打包）
 ```
 
 ## 开源发布清单
@@ -256,9 +330,9 @@ python3 -IB tests/test_offline.py   # 68 项离线单测，不联网（适配器
 - [x] `README.md` / `SKILL.md`
 - [x] `.gitignore`
 - [x] 修改 `README.md` 与 `LICENSE` 中的 `<your-name>`（已替换为 `Axel-Labhub`）
-- [x] `git init && git add . && git commit`（v0.1.0 → v0.4.0，含 tag）
+- [x] `git init && git add . && git commit`（v0.1.0 → v0.5.0，含 tag）
 - [x] `pyproject.toml` + `social-hot` 命令入口（`pip install .` 可用）
-- [ ] 在 GitHub 新建仓库后 `git remote add origin ... && git push -u origin main --tags`
+- [x] 在 GitHub 新建仓库并推送：https://github.com/Axel-Labhub/social-hot （公开，含全部分支、提交与 tag）
 
 ## License
 

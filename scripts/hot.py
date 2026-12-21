@@ -14,6 +14,8 @@ Usage
   python3 -IB scripts/hot.py fetch all --limit 5 --format json
   python3 -IB scripts/hot.py fetch all --save-dir snapshots
   python3 -IB scripts/hot.py diff --dir snapshots
+  python3 -IB scripts/hot.py trend --dir snapshots
+  python3 -IB scripts/hot.py brief --dir snapshots --top 5
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -228,6 +230,9 @@ def http_request(
     req_headers = {"User-Agent": UA}
     if headers:
         req_headers.update({k: v for k, v in headers.items() if v is not None})
+    if getattr(_TLS, "live_probe", False):
+        # doctor --live probes must stay fast: one attempt, no retry/backoff.
+        retries = 0
     host = urllib.parse.urlsplit(url).netloc
     last_error: Optional[Exception] = None
     for attempt in range(retries + 1):
@@ -401,13 +406,17 @@ def item(
     published_at: Optional[str] = None,
     platform_rank: Any = None,
 ) -> Dict[str, Any]:
+    heat_value = to_int(heat)
+    if heat_label is not None and "None" in heat_label:
+        # adapters sometimes format a missing value into the label (e.g. "热度 None")
+        heat_label = None
     return {
         "rank": rank,
         "title": clean(title, 200) or "",
         "url": url,
         "text": clean(text, 300),
         "author": clean(author, 80),
-        "heat": to_int(heat),
+        "heat": heat_value,
         "heat_label": heat_label,
         "metrics": metrics or {},
         "published_at": published_at,
@@ -532,7 +541,9 @@ def hot_zhihu(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]
 
 def hot_xiaohongshu(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
     # rednote SSR pages are large (~430 KB) and can be slow; keep a floor of 25s.
-    timeout = max(timeout, 25.0)
+    # doctor --live probes are the exception: they honour the probe timeout strictly.
+    if not getattr(_TLS, "live_probe", False):
+        timeout = max(timeout, 25.0)
     html_text = http_text(
         "https://www.rednote.com/en/trends",
         {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
@@ -1111,6 +1122,84 @@ def _snapshot_files(folder: str) -> List[str]:
     return sorted(f for f in os.listdir(folder) if _SNAPSHOT_RE.match(f))
 
 
+def _normalize_date_key(value: Optional[str]) -> Optional[str]:
+    """Normalise 'YYYY-MM-DD' / 'YYYYMMDD' to 'YYYYMMDD' (None stays None)."""
+    if not value:
+        return None
+    text = str(value).strip()
+    m = re.match(r"^(\d{4})-?(\d{2})-?(\d{2})$", text)
+    if not m:
+        raise ValueError(f"invalid date '{value}', expected YYYY-MM-DD")
+    year, month, day = (int(g) for g in m.groups())
+    try:
+        datetime(year, month, day)
+    except ValueError as exc:
+        raise ValueError(f"invalid date '{value}': {exc}") from exc
+    return f"{year:04d}{month:02d}{day:02d}"
+
+
+def _format_date_key(date_key: Optional[str]) -> Optional[str]:
+    if not date_key:
+        return None
+    return f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:8]}"
+
+
+def _parse_iso(text: Optional[str]) -> Optional[datetime]:
+    if not text:
+        return None
+    s = str(text).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=CN_TZ)
+    return dt.astimezone(CN_TZ)
+
+
+def _snapshot_iso(filename: str, snap: Dict[str, Any]) -> str:
+    """Best-effort snapshot timestamp: snapshot_at / retrieved_at / filename."""
+    iso = snap.get("snapshot_at") or snap.get("retrieved_at")
+    if iso:
+        return str(iso)
+    try:
+        dt = datetime.strptime(filename[:15], "%Y%m%dT%H%M%S").replace(tzinfo=CN_TZ)
+        return dt.isoformat()
+    except ValueError:
+        return ""
+
+
+def _short_time(iso: Optional[str]) -> str:
+    dt = _parse_iso(iso)
+    if dt is None:
+        return iso or "-"
+    return dt.strftime("%m-%d %H:%M")
+
+
+def _fmt_num(value: Any) -> str:
+    if value is None:
+        return "-"
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _fmt_span(minutes: Optional[int]) -> str:
+    if minutes is None:
+        return "-"
+    if minutes < 60:
+        return f"{minutes} 分钟"
+    return f"{minutes / 60.0:.1f} 小时"
+
+
+def _growth_pct(delta: int, base: int) -> float:
+    pct = round(delta / base * 100.0, 2)
+    return round(pct, 1) if abs(pct) >= 10 else pct
+
+
 def prune_snapshots(directory: str, keep: int) -> Dict[str, Any]:
     """Delete old snapshots so each platform keeps at most ``keep`` newest files.
 
@@ -1159,12 +1248,15 @@ def _load_json(path: str) -> Dict[str, Any]:
     return data
 
 
-def diff_platform(directory: str, slug: str, compare_to: str = "prev") -> Dict[str, Any]:
+def diff_platform(directory: str, slug: str, compare_to: str = "prev",
+                  as_of: Optional[str] = None) -> Dict[str, Any]:
     """Compare snapshots for one platform.
 
     ``compare_to="prev"`` compares the latest two snapshots; ``"first"`` compares
-    the earliest snapshot with the latest one.
+    the earliest snapshot with the latest one. ``as_of`` (YYYY-MM-DD or YYYYMMDD)
+    limits the comparison to snapshots taken on or before that date.
     """
+    as_of_key = _normalize_date_key(as_of)
     base: Dict[str, Any] = {
         "platform": slug,
         "name": PLATFORM_NAMES.get(slug, slug),
@@ -1178,6 +1270,8 @@ def diff_platform(directory: str, slug: str, compare_to: str = "prev") -> Dict[s
     }
     folder = os.path.join(os.path.expanduser(directory), slug)
     files = _snapshot_files(folder)
+    if as_of_key:
+        files = [f for f in files if f[:8] <= as_of_key]
     if not files:
         base["message"] = "no snapshots found"
         return base
@@ -1231,13 +1325,15 @@ def diff_platform(directory: str, slug: str, compare_to: str = "prev") -> Dict[s
 
 
 def diff_snapshots(directory: str, platforms: Optional[List[str]] = None,
-                   compare_to: str = "prev") -> Dict[str, Any]:
+                   compare_to: str = "prev", as_of: Optional[str] = None) -> Dict[str, Any]:
+    as_of_key = _normalize_date_key(as_of)
     slugs = platforms or PLATFORM_ORDER
     return {
         "generated_at": now_iso(),
         "dir": os.path.abspath(os.path.expanduser(directory)),
         "compare_to": compare_to,
-        "platforms": [diff_platform(directory, slug, compare_to) for slug in slugs],
+        "as_of": _format_date_key(as_of_key),
+        "platforms": [diff_platform(directory, slug, compare_to, as_of_key) for slug in slugs],
     }
 
 
@@ -1292,6 +1388,556 @@ def render_diff_md(data: Dict[str, Any]) -> str:
                 lines.append(f"  - {arrow}{abs(it['delta'])} #{it['prev_rank']} → #{it['rank']} {it['title']}")
         if not (r["new"] or r["dropped"] or r["moved"]):
             lines.append("- 与上次快照一致")
+    return "\n".join(lines).strip() + "\n"
+
+
+# --------------------------------------------------------------------------- #
+# Trend analysis & daily brief (from snapshots)
+# --------------------------------------------------------------------------- #
+
+def _load_platform_snapshots(directory: str, slug: str, window: int = 20,
+                             as_of_key: Optional[str] = None) -> Tuple[List[Tuple[str, Dict[str, Any]]], int]:
+    """Load snapshots for one platform, oldest → newest, limited to the window."""
+    folder = os.path.join(os.path.expanduser(directory), slug)
+    files = _snapshot_files(folder)
+    if as_of_key:
+        files = [f for f in files if f[:8] <= as_of_key]
+    if window and window > 0:
+        files = files[-window:]
+    snaps: List[Tuple[str, Dict[str, Any]]] = []
+    unreadable = 0
+    for name in files:
+        try:
+            snaps.append((name, _load_json(os.path.join(folder, name))))
+        except (OSError, ValueError):
+            unreadable += 1
+    return snaps, unreadable
+
+
+def trend_platform(directory: str, slug: str, window: int = 20, as_of: Optional[str] = None,
+                   min_streak: int = 2, top: int = 5) -> Dict[str, Any]:
+    """Per-platform trend metrics from its snapshot history.
+
+    - persistent: items on the latest snapshot whose consecutive streak (ending
+      at the latest snapshot) is at least ``min_streak``.
+    - rising: items on the latest snapshot whose heat grew (numeric heat, basis
+      "heat") or, when heat is unavailable/flat, whose rank improved (basis "rank").
+    """
+    as_of_key = _normalize_date_key(as_of)
+    base: Dict[str, Any] = {
+        "platform": slug,
+        "name": PLATFORM_NAMES.get(slug, slug),
+        "status": "no_snapshot",
+        "snapshot_count": 0,
+        "first_at": None,
+        "last_at": None,
+        "persistent_total": 0,
+        "rising_total": 0,
+        "persistent": [],
+        "rising": [],
+        "message": None,
+    }
+    snaps, _unreadable = _load_platform_snapshots(directory, slug, window, as_of_key)
+    base["snapshot_count"] = len(snaps)
+    if not snaps:
+        base["message"] = "no snapshots found"
+        return base
+    base["first_at"] = _snapshot_iso(*snaps[0])
+    base["last_at"] = _snapshot_iso(*snaps[-1])
+    if len(snaps) < 2:
+        base["status"] = "baseline"
+        base["message"] = "only one snapshot; trend analysis needs at least two"
+        return base
+    base["status"] = "ok"
+
+    timeline: List[Dict[str, Any]] = []
+    for name, snap in snaps:
+        iso = _snapshot_iso(name, snap)
+        keymap: Dict[str, Dict[str, Any]] = {}
+        for it in snap.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            key = _item_key(it)
+            if key in keymap:
+                continue
+            keymap[key] = it
+        timeline.append({"iso": iso, "dt": _parse_iso(iso), "map": keymap})
+    latest = timeline[-1]
+    total = len(timeline)
+
+    persistent: List[Dict[str, Any]] = []
+    rising: List[Dict[str, Any]] = []
+    for key, latest_item in latest["map"].items():
+        streak = 0
+        for entry in reversed(timeline):
+            if key in entry["map"]:
+                streak += 1
+            else:
+                break
+        appearances = sum(1 for entry in timeline if key in entry["map"])
+        streak_start = timeline[total - streak]
+        first_item = streak_start["map"][key]
+        latest_rank = latest_item.get("rank")
+        first_rank = first_item.get("rank")
+        rank_delta = None
+        if isinstance(latest_rank, int) and isinstance(first_rank, int):
+            rank_delta = first_rank - latest_rank
+
+        heat_series: List[Tuple[Dict[str, Any], int]] = []
+        for entry in timeline:
+            it = entry["map"].get(key)
+            if not it:
+                continue
+            heat = to_int(it.get("heat"))
+            if heat is not None and heat > 0:
+                heat_series.append((entry, heat))
+        first_heat = None
+        heat_delta = None
+        heat_growth_pct = None
+        span_minutes = None
+        if len(heat_series) >= 2:
+            first_heat = heat_series[0][1]
+            last_heat = heat_series[-1][1]
+            heat_delta = last_heat - first_heat
+            heat_growth_pct = _growth_pct(heat_delta, first_heat)
+            t0, t1 = heat_series[0][0]["dt"], heat_series[-1][0]["dt"]
+            if t0 and t1:
+                span_minutes = int(round((t1 - t0).total_seconds() / 60.0))
+
+        if streak >= max(1, int(min_streak)):
+            persistent.append({
+                "rank": latest_rank,
+                "title": latest_item.get("title") or "",
+                "url": latest_item.get("url"),
+                "streak": streak,
+                "appearances": appearances,
+                "snapshots_total": total,
+                "first_seen": streak_start["iso"],
+                "last_seen": latest["iso"],
+                "rank_delta": rank_delta,
+                "heat": to_int(latest_item.get("heat")),
+            })
+
+        basis = None
+        if heat_growth_pct is not None and heat_delta and heat_delta > 0:
+            basis = "heat"
+        elif rank_delta is not None and rank_delta > 0:
+            basis = "rank"
+        if basis:
+            rising.append({
+                "title": latest_item.get("title") or "",
+                "url": latest_item.get("url"),
+                "basis": basis,
+                "rank": latest_rank,
+                "first_rank": first_rank,
+                "rank_delta": rank_delta,
+                "heat": to_int(latest_item.get("heat")),
+                "first_heat": first_heat,
+                "heat_delta": heat_delta,
+                "heat_growth_pct": heat_growth_pct,
+                "span_minutes": span_minutes,
+                "streak": streak,
+                "appearances": appearances,
+                "first_seen": streak_start["iso"],
+                "last_seen": latest["iso"],
+            })
+
+    persistent.sort(key=lambda p: (-p["streak"], p.get("rank") if isinstance(p.get("rank"), int) else 999))
+    rising.sort(key=lambda p: (
+        0 if p["basis"] == "heat" else 1,
+        -(p["heat_growth_pct"] or 0.0),
+        -(p["rank_delta"] or 0),
+        p.get("rank") if isinstance(p.get("rank"), int) else 999,
+    ))
+    base["persistent_total"] = len(persistent)
+    base["rising_total"] = len(rising)
+    if top and top > 0:
+        persistent = persistent[:top]
+        rising = rising[:top]
+    base["persistent"] = persistent
+    base["rising"] = rising
+    return base
+
+
+def topic_diffusion(directory: str, platforms: Optional[List[str]] = None, window: int = 20,
+                    as_of: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Cross-platform diffusion order: when a topic first appeared on each platform.
+
+    Items from all snapshots in the window are clustered with the same heuristic
+    as ``cluster_topics``; for every cluster spanning ≥2 platforms, the earliest
+    appearance per platform is recorded and ordered by time.
+    """
+    as_of_key = _normalize_date_key(as_of)
+    slugs = platforms or PLATFORM_ORDER
+    order = {slug: i for i, slug in enumerate(PLATFORM_ORDER)}
+    far_future = datetime(9999, 12, 31, tzinfo=CN_TZ)
+    clusters: List[Dict[str, Any]] = []
+    for slug in slugs:
+        snaps, _unreadable = _load_platform_snapshots(directory, slug, window, as_of_key)
+        name = PLATFORM_NAMES.get(slug, slug)
+        for filename, snap in snaps:
+            iso = _snapshot_iso(filename, snap)
+            dt = _parse_iso(iso)
+            for it in snap.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
+                title = it.get("title") or ""
+                tokens = topic_tokens(title)
+                if not tokens:
+                    continue
+                target = None
+                for cluster in clusters:
+                    if is_similar_topics(tokens, cluster["tokens"]):
+                        target = cluster
+                        break
+                if target is None:
+                    target = {"tokens": tokens, "topic": title, "members": []}
+                    clusters.append(target)
+                target["members"].append({
+                    "platform": slug, "name": name, "rank": it.get("rank"),
+                    "title": title, "url": it.get("url"), "iso": iso, "dt": dt,
+                })
+
+    out: List[Dict[str, Any]] = []
+    for cluster in clusters:
+        earliest: Dict[str, Tuple[Tuple[datetime, int], Dict[str, Any]]] = {}
+        for m in cluster["members"]:
+            rank = m.get("rank") if isinstance(m.get("rank"), int) else 999
+            key = (m["dt"] or far_future, rank)
+            current = earliest.get(m["platform"])
+            if current is None or key < current[0]:
+                earliest[m["platform"]] = (key, m)
+        if len(earliest) < 2:
+            continue
+        entries = [v[1] for v in earliest.values()]
+        entries.sort(key=lambda m: (m["dt"] or far_future, order.get(m["platform"], 99)))
+        times = [m["dt"] for m in entries if m["dt"] is not None]
+        span_minutes = int(round((max(times) - min(times)).total_seconds() / 60.0)) if len(times) >= 2 else 0
+        out.append({
+            "topic": cluster["topic"],
+            "platform_count": len(entries),
+            "platforms": [m["platform"] for m in entries],
+            "first_seen": entries[0]["iso"],
+            "last_seen": entries[-1]["iso"],
+            "span_minutes": span_minutes,
+            "order": [{
+                "platform": m["platform"], "name": m["name"], "first_seen": m["iso"],
+                "rank": m.get("rank"), "title": m.get("title") or "", "url": m.get("url"),
+            } for m in entries],
+        })
+
+    def _last_ts(item: Dict[str, Any]) -> float:
+        dt = _parse_iso(item.get("last_seen"))
+        return dt.timestamp() if dt else 0.0
+
+    out.sort(key=lambda c: (-c["platform_count"], -_last_ts(c), c["topic"]))
+    return out
+
+
+def trend_snapshots(directory: str, platforms: Optional[List[str]] = None, window: int = 20,
+                    as_of: Optional[str] = None, min_streak: int = 2, top: int = 5) -> Dict[str, Any]:
+    as_of_key = _normalize_date_key(as_of)
+    slugs = platforms or PLATFORM_ORDER
+    rows = [trend_platform(directory, slug, window=window, as_of=as_of_key,
+                           min_streak=min_streak, top=top) for slug in slugs]
+    diffusion = topic_diffusion(directory, platforms=slugs, window=window, as_of=as_of_key)
+    summary = {
+        "platforms_total": len(rows),
+        "platforms_with_trend": sum(1 for r in rows if r["status"] == "ok"),
+        "persistent_items": sum(r["persistent_total"] for r in rows),
+        "rising_items": sum(r["rising_total"] for r in rows),
+        "diffusion_topics": len(diffusion),
+    }
+    return {
+        "generated_at": now_iso(),
+        "dir": os.path.abspath(os.path.expanduser(directory)),
+        "window": window,
+        "as_of": _format_date_key(as_of_key),
+        "min_streak": min_streak,
+        "top": top,
+        "summary": summary,
+        "platforms": rows,
+        "diffusion": diffusion,
+    }
+
+
+def render_trend_md(data: Dict[str, Any]) -> str:
+    s = data["summary"]
+    window_text = f"每平台最近 {data['window']} 份快照" if data.get("window") else "全部快照"
+    lines = [
+        "# 热榜趋势分析",
+        "",
+        f"- 生成时间：{data['generated_at']} | 快照目录：`{data['dir']}`",
+        f"- 窗口：{window_text}" + (f" | 截至 {data['as_of']}" if data.get("as_of") else ""),
+        f"- 汇总：{s['platforms_with_trend']} 个平台有趋势数据 | 持续在榜 {s['persistent_items']} 条"
+        f" | 上升 {s['rising_items']} 条 | 跨平台扩散 {s['diffusion_topics']} 组",
+        "",
+        f"## 跨平台扩散顺序（{len(data['diffusion'])} 组）",
+        "",
+    ]
+    if not data["diffusion"]:
+        lines.append("- 窗口内未发现同一话题在 ≥2 个平台先后出现。")
+    top = data.get("top") or 0
+    diffusion = data["diffusion"][:top] if top else data["diffusion"]
+    for idx, c in enumerate(diffusion, 1):
+        chain = " → ".join(
+            f"{o['name']} #{o['rank']}（{_short_time(o['first_seen'])}）" for o in c["order"]
+        )
+        lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台，跨 {c['span_minutes']} 分钟：{chain}")
+        for o in c["order"]:
+            line = f"   - {o['name']} #{o['rank']}（{_short_time(o['first_seen'])}）：{o['title']}"
+            if o.get("url"):
+                line += f" <{o['url']}>"
+            lines.append(line)
+
+    for r in data["platforms"]:
+        lines.append("")
+        head = f"## {r['name']} `{r['platform']}`"
+        if r["status"] == "no_snapshot":
+            lines.append(f"{head} — 无快照")
+            continue
+        if r["status"] == "baseline":
+            lines.append(f"{head} — 仅 1 份快照（{_short_time(r['last_at'])}），趋势分析至少需要 2 份")
+            continue
+        if r["status"] != "ok":
+            lines.append(f"{head} — {r['status']}: {r.get('message')}")
+            continue
+        lines.append(
+            f"{head} — {r['snapshot_count']} 份快照"
+            f"（{_short_time(r['first_at'])} → {_short_time(r['last_at'])}）"
+        )
+        lines.append(f"- **持续在榜**（连续 ≥{data['min_streak']} 次，共 {r['persistent_total']} 条）")
+        if r["persistent"]:
+            for p in r["persistent"]:
+                extra = f"连续 {p['streak']} 次 | 在榜 {p['appearances']}/{p['snapshots_total']} 份"
+                if p.get("rank_delta"):
+                    arrow = "↑" if p["rank_delta"] > 0 else "↓"
+                    extra += f" | 排名 {arrow}{abs(p['rank_delta'])}"
+                line = f"  - #{p['rank']} {p['title']} — {extra}"
+                if p.get("url"):
+                    line += f" <{p['url']}>"
+                lines.append(line)
+        else:
+            lines.append("  - 无")
+        lines.append(f"- **热度增速**（共 {r['rising_total']} 条）")
+        if r["rising"]:
+            for p in r["rising"]:
+                rank_desc = (f"#{p['first_rank']} → #{p['rank']}"
+                             if p.get("first_rank") is not None else f"#{p['rank']}")
+                if p["basis"] == "heat":
+                    desc = f"热度 +{p['heat_growth_pct']}%（{_fmt_num(p['first_heat'])} → {_fmt_num(p['heat'])}"
+                    if p.get("span_minutes") is not None:
+                        desc += f"，{_fmt_span(p['span_minutes'])}"
+                    desc += "）"
+                else:
+                    desc = f"无热度值，按排名上升 ↑{p['rank_delta']}"
+                line = f"  - {p['title']} — {desc} | {rank_desc}"
+                if p.get("url"):
+                    line += f" <{p['url']}>"
+                lines.append(line)
+        else:
+            lines.append("  - 无")
+    return "\n".join(lines).strip() + "\n"
+
+
+def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
+                    platforms: Optional[List[str]] = None,
+                    title: Optional[str] = None) -> Dict[str, Any]:
+    """Build a daily brief from the latest snapshot of each platform on ``date``."""
+    root = os.path.abspath(os.path.expanduser(directory))
+    slugs = platforms or PLATFORM_ORDER
+    date_key = _normalize_date_key(date)
+    if not date_key:
+        keys = [f[:8] for slug in slugs for f in _snapshot_files(os.path.join(root, slug))]
+        if not keys:
+            raise ValueError(f"no snapshots found under {root}")
+        date_key = max(keys)
+    date_display = _format_date_key(date_key)
+
+    latest_results: List[Dict[str, Any]] = []
+    missing: List[Dict[str, Any]] = []
+    for slug in slugs:
+        folder = os.path.join(root, slug)
+        files = [f for f in _snapshot_files(folder) if f[:8] == date_key]
+        name = PLATFORM_NAMES.get(slug, slug)
+        if not files:
+            missing.append({"platform": slug, "name": name})
+            continue
+        try:
+            snap = _load_json(os.path.join(folder, files[-1]))
+        except (OSError, ValueError) as exc:
+            missing.append({"platform": slug, "name": name, "error": str(exc)})
+            continue
+        snap.setdefault("platform", slug)
+        snap.setdefault("name", name)
+        snap.setdefault("status", "ok")
+        snap.setdefault("count", len(snap.get("items") or []))
+        snap["snapshot_at"] = _snapshot_iso(files[-1], snap)
+        latest_results.append(snap)
+    if not latest_results:
+        raise ValueError(f"no snapshots found for {date_display} under {root}")
+
+    cross = cluster_topics(latest_results)
+    changes = diff_snapshots(directory, slugs, compare_to="prev", as_of=date_key)
+    trend = trend_snapshots(directory, slugs, window=20, as_of=date_key, top=top)
+    change_rows = changes["platforms"]
+    ok_changes = [r for r in change_rows if r["status"] == "ok"]
+    summary = {
+        "platforms_total": len(slugs),
+        "platforms_included": len(latest_results),
+        "platforms_missing": len(missing),
+        "items_total": sum(len(r.get("items") or []) for r in latest_results),
+        "cross_platform_topics": len(cross),
+        "new_items": sum(len(r["new"]) for r in ok_changes),
+        "dropped_items": sum(len(r["dropped"]) for r in ok_changes),
+        "moved_items": sum(len(r["moved"]) for r in ok_changes),
+        "persistent_items": trend["summary"]["persistent_items"],
+        "rising_items": trend["summary"]["rising_items"],
+        "diffusion_topics": trend["summary"]["diffusion_topics"],
+    }
+    return {
+        "generated_at": now_iso(),
+        "title": title or f"每日热点简报 · {date_display}",
+        "date": date_display,
+        "dir": root,
+        "top": top,
+        "summary": summary,
+        "missing": missing,
+        "cross_platform": cross,
+        "changes": change_rows,
+        "trend": {"platforms": trend["platforms"], "diffusion": trend["diffusion"]},
+        "platforms": latest_results,
+    }
+
+
+def render_brief_md(data: Dict[str, Any]) -> str:
+    s = data["summary"]
+    top = data.get("top") or 0
+    lines = [
+        f"# {data['title']}",
+        "",
+        f"- 日期：{data['date']} | 生成时间：{data['generated_at']} | 快照目录：`{data['dir']}`",
+        f"- 收录：{s['platforms_included']}/{s['platforms_total']} 个平台 | 共 {s['items_total']} 条"
+        f" | 跨平台热议 {s['cross_platform_topics']} 组 | 新上榜 {s['new_items']} | 掉榜 {s['dropped_items']}"
+        f" | 排名变化 {s['moved_items']} | 持续在榜 {s['persistent_items']} | 上升 {s['rising_items']}"
+        f" | 跨平台扩散 {s['diffusion_topics']} 组",
+        "",
+        "## 一、跨平台热议话题",
+        "",
+    ]
+    cross = data["cross_platform"][:top] if top else data["cross_platform"]
+    if cross:
+        for idx, c in enumerate(cross, 1):
+            best: Dict[str, Dict[str, Any]] = {}
+            for m in c["members"]:
+                best.setdefault(m["platform"], m)
+            tags = "、".join(f"{m['name']} #{m['rank']}" for m in best.values())
+            lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台：{tags}")
+            for m in c["members"]:
+                line = f"   - {m['name']} #{m['rank']}：{m['title']}"
+                if m.get("heat_label"):
+                    line += f"（{m['heat_label']}）"
+                if m.get("url"):
+                    line += f" <{m['url']}>"
+                lines.append(line)
+    else:
+        lines.append("- 当日快照未发现同一话题出现在 ≥2 个平台。")
+
+    lines += ["", "## 二、新上榜与排名变化（较各自上一份快照）", ""]
+    any_change = False
+    for r in data["changes"]:
+        if r["status"] != "ok" or not (r["new"] or r["dropped"] or r["moved"]):
+            continue
+        any_change = True
+        lines.append(
+            f"- **{r['name']}** `{r['platform']}`：新上榜 {len(r['new'])} | 掉榜 {len(r['dropped'])}"
+            f" | 排名变化 {len(r['moved'])}"
+        )
+        for it in r["new"]:
+            line = f"  - 新上榜 #{it['rank']} {it['title']}"
+            if it.get("url"):
+                line += f" <{it['url']}>"
+            lines.append(line)
+        for it in r["dropped"]:
+            line = f"  - 掉榜（原 #{it['prev_rank']}）{it['title']}"
+            if it.get("url"):
+                line += f" <{it['url']}>"
+            lines.append(line)
+        moved = r["moved"][:top] if top else r["moved"]
+        for it in moved:
+            arrow = "↑" if it["delta"] > 0 else "↓"
+            lines.append(f"  - {arrow}{abs(it['delta'])} #{it['prev_rank']} → #{it['rank']} {it['title']}")
+    if not any_change:
+        lines.append("- 各平台与上一份快照相比无变化，或仅有 1 份快照（暂无对比基线）。")
+
+    lines += ["", "## 三、趋势亮点", "", "### 跨平台扩散顺序", ""]
+    diffusion = data["trend"]["diffusion"][:top] if top else data["trend"]["diffusion"]
+    if diffusion:
+        for idx, c in enumerate(diffusion, 1):
+            chain = " → ".join(f"{o['name']}（{_short_time(o['first_seen'])}）" for o in c["order"])
+            lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台，跨 {c['span_minutes']} 分钟：{chain}")
+    else:
+        lines.append("- 窗口内无跨平台扩散话题。")
+
+    lines += ["", "### 持续在榜", ""]
+    persistent_lines: List[Tuple[int, str, Dict[str, Any]]] = []
+    for r in data["trend"]["platforms"]:
+        for p in r.get("persistent") or []:
+            persistent_lines.append((p["streak"], r["name"], p))
+    persistent_lines.sort(key=lambda x: (-x[0], x[2].get("rank") if isinstance(x[2].get("rank"), int) else 999))
+    if persistent_lines:
+        shown = persistent_lines[:top] if top else persistent_lines
+        for streak, pname, p in shown:
+            lines.append(
+                f"- **{pname}** #{p['rank']} {p['title']} — 连续 {p['streak']} 次在榜"
+                f"（在榜 {p['appearances']}/{p['snapshots_total']} 份）"
+            )
+    else:
+        lines.append("- 暂无连续在榜条目（需要至少 2 份快照）。")
+
+    lines += ["", "### 热度增速", ""]
+    rising_lines: List[Tuple[int, float, int, str, Dict[str, Any]]] = []
+    for r in data["trend"]["platforms"]:
+        for p in r.get("rising") or []:
+            rising_lines.append((0 if p["basis"] == "heat" else 1,
+                                 p.get("heat_growth_pct") or 0.0,
+                                 p.get("rank_delta") or 0, r["name"], p))
+    rising_lines.sort(key=lambda x: (x[0], -x[1], -x[2]))
+    if rising_lines:
+        shown = rising_lines[:top] if top else rising_lines
+        for basis, _pct, _delta, pname, p in shown:
+            if p["basis"] == "heat":
+                lines.append(
+                    f"- **{pname}** {p['title']} — 热度 +{p['heat_growth_pct']}%"
+                    f"（{_fmt_num(p['first_heat'])} → {_fmt_num(p['heat'])}）"
+                )
+            else:
+                lines.append(
+                    f"- **{pname}** {p['title']} — 排名 ↑{p['rank_delta']}"
+                    f"（#{p['first_rank']} → #{p['rank']}，无热度值）"
+                )
+    else:
+        lines.append("- 暂无上升条目。")
+
+    lines += ["", f"## 四、各平台 Top {top}", ""]
+    for r in data["platforms"]:
+        lines.append(f"### {r['name']} `{r['platform']}`（{_short_time(r.get('snapshot_at'))}）")
+        items = r.get("items") or []
+        for it in (items[:top] if top else items):
+            heat = it.get("heat_label") or (f"heat {it['heat']}" if it.get("heat") is not None else "")
+            line = f"{it['rank']}. {it['title']}"
+            if heat:
+                line += f" — {heat}"
+            if it.get("url"):
+                line += f" <{it['url']}>"
+            lines.append(line)
+        lines.append("")
+
+    lines.append("## 五、数据说明")
+    if data["missing"]:
+        lines.append("- 当日无快照平台：" + "、".join(f"{m['name']}（{m['platform']}）" for m in data["missing"]))
+    lines.append("- 热度口径各平台不同（热度 / 播放 / 搜索人数 / 无热度值），不可跨平台比较数值。")
+    lines.append("- 跨平台聚类、扩散顺序与趋势均为启发式结果，引用前请核对原始标题与链接。")
     return "\n".join(lines).strip() + "\n"
 
 
@@ -1535,6 +2181,9 @@ def doctor_live(timeout: float = 10.0, platforms: Optional[List[str]] = None) ->
 
     def probe(slug: str) -> Tuple[str, Dict[str, Any], int]:
         started = time.monotonic()
+        # Live probes are single attempts with a strict timeout: no retry/backoff
+        # and no 25s floor for xiaohongshu, so a slow platform cannot stall the run.
+        _TLS.live_probe = True
         try:
             res = fetch_hot(slug, limit=1, timeout=timeout)
         except Exception as exc:  # noqa: BLE001
@@ -1543,6 +2192,8 @@ def doctor_live(timeout: float = 10.0, platforms: Optional[List[str]] = None) ->
                 "backend": None, "count": 0, "error": str(exc),
                 "error_code": getattr(exc, "code", None) or "unexpected_error",
             }
+        finally:
+            _TLS.live_probe = False
         return slug, res, int((time.monotonic() - started) * 1000)
 
     try:
@@ -1657,12 +2308,35 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_diff.add_argument("--platform", default="all", help="Platform slug, or 'all'")
     p_diff.add_argument("--compare-to", choices=["prev", "first"], default="prev",
                         help="prev: latest two snapshots (default); first: earliest snapshot vs latest")
+    p_diff.add_argument("--as-of", default="",
+                        help="Only use snapshots on or before this date (YYYY-MM-DD)")
     p_diff.add_argument("--format", choices=["markdown", "json"], default="markdown")
 
     p_prune = sub.add_parser("prune", help="Delete old snapshots, keeping the newest N per platform")
     p_prune.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
     p_prune.add_argument("--keep", type=int, required=True, help="Number of newest snapshots to keep per platform")
     p_prune.add_argument("--format", choices=["markdown", "json"], default="markdown")
+
+    p_trend = sub.add_parser("trend", help="Trend analysis from snapshots: persistence, heat growth, diffusion order")
+    p_trend.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
+    p_trend.add_argument("--platform", default="all", help="Platform slug, or 'all'")
+    p_trend.add_argument("--window", type=int, default=20,
+                         help="Analyze at most the newest N snapshots per platform (0 = all, default 20)")
+    p_trend.add_argument("--top", type=int, default=5, help="Max entries per list (0 = all, default 5)")
+    p_trend.add_argument("--min-streak", type=int, default=2,
+                         help="Minimum consecutive snapshots to count as persistent (default 2)")
+    p_trend.add_argument("--as-of", default="",
+                         help="Only use snapshots on or before this date (YYYY-MM-DD)")
+    p_trend.add_argument("--format", choices=["markdown", "json"], default="markdown")
+
+    p_brief = sub.add_parser("brief", help="Render a daily hot-topic brief from snapshots")
+    p_brief.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
+    p_brief.add_argument("--date", default="", help="Snapshot date YYYY-MM-DD (default: latest available)")
+    p_brief.add_argument("--platform", default="all", help="Platform slug, or 'all'")
+    p_brief.add_argument("--top", type=int, default=5, help="Items per platform / list (default 5)")
+    p_brief.add_argument("--title", default="", help="Custom brief title")
+    p_brief.add_argument("--output", default="", help="Also write the rendered brief to this file")
+    p_brief.add_argument("--format", choices=["markdown", "json"], default="markdown")
 
     args = parser.parse_args(argv)
     try:
@@ -1733,12 +2407,70 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
             return 2
-        data = diff_snapshots(args.dir, slugs, compare_to=args.compare_to)
+        try:
+            data = diff_snapshots(args.dir, slugs, compare_to=args.compare_to, as_of=args.as_of or None)
+        except ValueError as exc:
+            print(f"Invalid --as-of: {exc}", file=sys.stderr)
+            return 2
         if args.format == "json":
             print(json.dumps(data, ensure_ascii=False, indent=2))
         else:
             sys.stdout.write(render_diff_md(data))
         return 0 if any(r["status"] in ("ok", "baseline") for r in data["platforms"]) else 2
+
+    if args.cmd == "trend":
+        target = args.platform.strip().lower()
+        if target == "all":
+            slugs = None
+        elif target in ADAPTERS:
+            slugs = [target]
+        else:
+            print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
+            return 2
+        try:
+            data = trend_snapshots(args.dir, slugs, window=args.window, as_of=args.as_of or None,
+                                   min_streak=args.min_streak, top=args.top)
+        except ValueError as exc:
+            print(f"Invalid --as-of: {exc}", file=sys.stderr)
+            return 2
+        if args.format == "json":
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            sys.stdout.write(render_trend_md(data))
+        return 0 if data["summary"]["platforms_with_trend"] > 0 else 2
+
+    if args.cmd == "brief":
+        target = args.platform.strip().lower()
+        if target == "all":
+            slugs = None
+        elif target in ADAPTERS:
+            slugs = [target]
+        else:
+            print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
+            return 2
+        try:
+            data = brief_snapshots(args.dir, date=args.date or None, top=args.top,
+                                   platforms=slugs, title=args.title or None)
+        except ValueError as exc:
+            print(f"brief: {exc}", file=sys.stderr)
+            return 2
+        if args.format == "json":
+            text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        else:
+            text = render_brief_md(data)
+        if args.output:
+            out_path = os.path.expanduser(args.output)
+            parent = os.path.dirname(os.path.abspath(out_path))
+            try:
+                os.makedirs(parent, exist_ok=True)
+                with open(out_path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            except OSError as exc:
+                print(f"brief: cannot write {out_path}: {exc}", file=sys.stderr)
+                return 2
+            print(f"[social-hot] wrote brief to {out_path}", file=sys.stderr)
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        return 0
 
     if args.cmd == "fetch":
         target = args.platform.strip().lower()
