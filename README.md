@@ -18,7 +18,7 @@
 - **跨平台话题聚类**：`fetch all` 自动把同一话题在多平台同时上榜的条目归为一组（支持 `#话题#` 标签、短词合并、同平台多条）
 - **快照与变化对比**：`--save-dir` 保存每次抓取（含 `limit`），`--keep N` 自动保留最新 N 份；`diff` 对比相邻两次或首次→最新，列出新上榜 / 掉榜 / 排名变化；对比自动截断到两份快照的共同深度（如 5 条 vs 10 条只比前 5），避免榜单变长被误判为新上榜
 - **趋势分析**：`trend` 基于多份快照计算持续在榜（连续在榜轮次）、热度增速（热度值变化百分比，无热度值时按排名上升）、跨平台扩散顺序（同一话题在各平台首次出现的时间先后）；窗口内深度不一致时按最浅快照的共同深度计算
-- **每日热点简报**：`brief` 从快照目录生成日报（跨平台热议、新上榜/掉榜/排名变化、趋势亮点、各平台 Top N、数据说明），支持 Markdown / JSON / 自包含 HTML 网页（`--format html` 输出可反复覆盖更新的 `index.html`，`--refresh N` 可自动刷新）
+- **每日热点简报**：`brief` 从快照目录生成日报（跨平台热议、新上榜/掉榜/排名变化、趋势亮点、各平台 Top N、数据说明），支持 Markdown / JSON / 自包含 HTML 网页（搜索与平台筛选、排名 sparkline、刷新保持筛选与滚动位置、历史归档与日期切换）
 - **内置定时调度**：`schedule install` 直接写入系统级计划任务（macOS launchd / Linux crontab，不依赖任何外部调度平台）：每天定时抓取快照并重新生成同一份 `index.html`；`--proxy` 会写入定时抓取命令（推荐 `--proxy auto`）；`schedule status` / `schedule uninstall` 查看与卸载
 - **可控网络**：默认直连（忽略环境变量代理）；`--proxy auto` 自动读取系统代理（macOS `scutil --proxy` → `HTTPS_PROXY`/`HTTP_PROXY` → 探测本地 7897/7890/1087/10809），海外平台走代理、国内直连；也可用单 URL 或 `scope=URL` 分流规则；`--proxy` 可放在子命令前或后；429 尊重 `Retry-After` 退避
 - **可诊断**：`doctor` 查看凭据与路由就绪状态，`doctor --live` 逐平台真实探测并给出耗时与错误码（单次请求、严格超时、不重试）
@@ -74,6 +74,7 @@ python3 -IB scripts/hot.py trend --dir snapshots --platform bilibili --window 10
 python3 -IB scripts/hot.py brief --dir snapshots --top 5
 python3 -IB scripts/hot.py brief --dir snapshots --date 2026-12-19 --output brief-20261219.md
 python3 -IB scripts/hot.py brief --dir snapshots --top 5 --format html --output-dir web --refresh 300
+python3 -IB scripts/hot.py brief --dir snapshots --top 5 --format html --output-dir web --refresh 300 --archive-all  # 回填所有快照日期的归档页
 
 # 内置定时任务：每天 09:00/14:00/21:00 抓取并更新网页，21:05 再刷新一次简报
 python3 -IB scripts/hot.py schedule install --snap-dir snapshots --brief-dir web --proxy auto
@@ -130,8 +131,9 @@ python3 -IB scripts/hot.py schedule uninstall
 | `--top N` | 各平台 Top N 与各榜单条数（默认 5） |
 | `--title TEXT` | 自定义简报标题（默认「每日热点简报 · 日期」） |
 | `--output FILE` | 同时把渲染结果写入文件（Markdown / JSON / HTML，随 `--format`） |
-| `--output-dir DIR` | 写入目录：`--format html` 写 `DIR/index.html`（每次运行覆盖更新，适合定时任务）；Markdown/JSON 写 `DIR/social-hot-每日简报-<日期>.md/.json` |
-| `--refresh N` | 仅 `--format html`：页面内嵌 `meta refresh`，每 N 秒自动刷新（默认 0 关闭） |
+| `--output-dir DIR` | 写入目录：`--format html` 写 `DIR/index.html`，同时写 `DIR/archive/<日期>.html`、`DIR/archive/manifest.json` 和 `DIR/archive/index.html`；Markdown/JSON 写 `DIR/social-hot-每日简报-<日期>.md/.json` |
+| `--refresh N` | 仅 `--format html`：页面每 N 秒检查更新（无 JS 时回退为 `meta refresh`；有 JS 时保持筛选与滚动位置，输入框聚焦/标签页隐藏时跳过）；默认 0 关闭 |
+| `--archive-all` | 仅 `--format html --output-dir`：额外为快照目录中的每个日期生成归档页（一次性回填；日常运行自动归档当日） |
 | `--format` | `markdown`（默认）、`json` 或 `html` |
 
 `schedule` 子命令（内置定时调度，写入系统计划任务）：
@@ -308,9 +310,9 @@ export THREADS_ACCESS_TOKEN="..."
 - 深度对齐：`diff` 只比较两份快照都能观测到的排名（`min(depth)`）；`trend` / `diffusion` 只使用窗口内最浅快照的深度（平台级 `depth` / `truncated`），因此榜单从 5 条扩到 10 条不会产生假的新上榜、假持续在榜或假扩散。
 - 平台 `status`：`ok`（≥2 份快照）、`baseline`（仅 1 份）、`no_snapshot`（无快照）。
 
-`brief` 输出 `{generated_at, title, date, dir, top, summary, missing, cross_platform, changes, trend:{platforms, diffusion}, platforms}`：`platforms` 为当日各平台最新快照，`cross_platform` 为当日跨平台聚类，`changes` 为 `diff` 的每平台结果（截至当日），`trend` 复用 `trend` 的分析结果，`missing` 为当日无快照的平台。
+`brief` 输出 `{generated_at, title, date, dir, top, summary, missing, cross_platform, changes, trend:{platforms, diffusion}, platforms}`：`platforms` 为当日各平台最新快照（每个 item 额外带 `rank_history`：近 12 份快照的排名序列，未上榜为 `null`），`cross_platform` 为当日跨平台聚类，`changes` 为 `diff` 的每平台结果（截至当日），`trend` 复用 `trend` 的分析结果，`missing` 为当日无快照的平台。
 
-`--format html` 渲染同一份数据的自包含网页（内联 CSS，无外部依赖，支持浅色/深色主题）：包含统计卡片、跨平台热议、新上榜与排名变化、跨平台扩散顺序、持续在榜与热度增速表格、各平台 Top N 卡片、数据说明；默认写入 `--output-dir` 下的 `index.html`，定时任务每次运行覆盖更新同一文件；`--refresh N` 会写入 `<meta http-equiv="refresh" content="N">`。所有动态文本做 HTML 转义，非 `http(s)` 链接不会生成 `href`。
+`--format html` 渲染同一份数据的自包含网页（内联 CSS 与 JS，无外部依赖，支持浅色/深色主题）：包含统计卡片、搜索框与平台筛选、跨平台热议、新上榜与排名变化、跨平台扩散顺序、持续在榜与热度增速表格、各平台 Top N 卡片（含近 12 份快照的排名 sparkline）、数据说明；页头有日期切换（上一期/下一期/历史归档），页脚显示生成时间。默认写入 `--output-dir` 下的 `index.html`，并同时归档到 `archive/<日期>.html`（附 `archive/manifest.json` 与 `archive/index.html` 索引页）；定时任务每次运行覆盖更新 `index.html` 并新增当日归档。`--refresh N` 写入 `<meta http-equiv="refresh">` 供无 JS 客户端使用；有 JS 时由脚本接管，定时检查 `social-hot-generated` 版本，只在数据变化时重载，并在 `sessionStorage` 保存/恢复搜索词、平台筛选与滚动位置。所有动态文本做 HTML 转义，非 `http(s)` 链接不会生成 `href`。
 
 `doctor --live` 输出 `{version, generated_at, timeout, proxy_rules, proxy_auto, summary:{total, ok, failed}, platforms:[...]}`，每个平台含 `ready`、`mode`、`status`、`latency_ms`、`count`、`backend`、`error_code`、`error`；`proxy_auto` 记录 `auto` 是否启用、解析出的代理与来源（`scutil` / 环境变量 / `port-probe`）。
 
@@ -328,9 +330,10 @@ export THREADS_ACCESS_TOKEN="..."
 10. **代理与重试**：默认忽略环境变量代理直连；`--proxy auto` 会依次读取 macOS `scutil --proxy`、`HTTPS_PROXY`/`HTTP_PROXY`、探测本地 7897/7890/1087/10809，并设为 `intl=代理,cn=direct`；按平台分流规则只对显式配置的 scope 生效。429 与 5xx 会重试一次并尊重 `Retry-After`（上限 8 秒）；403 不重试。每个平台的抓取有硬性总预算（普通抓取 `--timeout + 5s`，`doctor --live` 严格等于 `--timeout`），由后台线程强制执行；小红书适配器超时下限 20 秒但受总预算约束，慢平台不会拖长整批。
 11. **趋势分析依赖快照历史**：`trend` / `brief` 只读取 `--save-dir` 保存的成功快照（按文件名时间戳排序）；至少 2 份快照才能计算持续在榜与热度增速，跨平台扩散需要话题在 ≥2 个平台出现。`--window` 截断后 `streak` / `appearances` 只在窗口内计算；`--as-of` / `--date` 按快照文件名的本地日期（UTC+8）过滤。热度增速仅在同平台、同一条目的数值热度之间比较（置顶/无热度值的条目不参与，改按排名上升）；条目跨快照按归一化标题匹配，标题大改会被视为新条目。窗口内快照深度不一致时按最浅快照的共同深度计算（`depth` / `truncated`），避免榜单扩条带来的假趋势。
 12. **每日简报是模板化汇总**：`brief` 不含实时抓取，内容取决于当日快照覆盖的平台；无快照平台会在「数据说明」列出。`cross_platform` / `diffusion` 均为启发式聚类结果，可能存在误合并或漏合并，引用前请核对原始标题与链接。
-13. **内置定时任务依赖系统调度器**：macOS 用 launchd（`gui/<uid>` 用户级，登录后生效；可用 `launchctl print gui/$(id -u)/com.social-hot.collect` 排查），Linux 用 crontab（需 cron 服务运行）。任务使用安装时解析出的绝对路径（Python 解释器、快照目录、页面目录），移动仓库或更换 Python 后请重新 `schedule install`；卸载请用 `schedule uninstall`（不要手工删一半）。定时任务只抓取并覆盖 `index.html`，不依赖网络服务或第三方平台。
+13. **内置定时任务依赖系统调度器**：macOS 用 launchd（`gui/<uid>` 用户级，登录后生效；可用 `launchctl print gui/$(id -u)/com.social-hot.collect` 排查），Linux 用 crontab（需 cron 服务运行）。任务使用安装时解析出的绝对路径（Python 解释器、快照目录、页面目录），移动仓库或更换 Python 后请重新 `schedule install`；卸载请用 `schedule uninstall`（不要手工删一半）。定时任务抓取后覆盖 `index.html` 并把当日页面归档到 `archive/<日期>.html`（同时更新 `archive/manifest.json` 与 `archive/index.html`），不依赖网络服务或第三方平台。
 14. **受限环境需在系统终端执行安装**：在应用沙箱内（如某些桌面 Agent 的运行环境）`launchctl bootstrap` 可能返回 `Input/output error`、`crontab` 可能提示 `operation not permitted`，此时 plist/页面配置已写出但任务未加载（`schedule status` 显示 `plist=yes loaded=no`）。请在系统「终端」里重新执行同一条 `schedule install` 命令（或按提示执行 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.social-hot.collect.plist`）。
 15. **快照深度对齐**：0.7.0 起快照写入 `limit`；旧快照无 `limit` 时按连续排名 1..N 推断深度。`diff` / `brief` 的「新上榜 / 掉榜 / 排名变化」只在两次快照共同可观测的排名内比较（页面与 Markdown 会标注「按共同深度 #1–N 对比」），`trend` / `diffusion` 按窗口内最浅快照的深度计算；需要完整 10 条趋势时请保持所有快照使用相同 `--limit`。
+16. **历史归档**：`--format html --output-dir` 每次运行都会把当日页面写入 `archive/<日期>.html` 并更新 `archive/manifest.json` 与 `archive/index.html`；历史归档页是生成时的静态副本，不会随新数据重算（需要重算可用 `--archive-all` 重新生成）。页头日期切换只列出已有归档文件的日期；`archive/` 目录可整体拷走或部署到静态托管。
 
 ## English
 
@@ -351,7 +354,11 @@ hashtag-aware). Use `fetch --save-dir DIR [--keep N]` plus `diff --dir DIR
 --keep N` trims old snapshots. `trend --dir DIR` adds persistence streaks, heat
 growth and cross-platform diffusion order, and `brief --dir DIR [--date D]
 [--output FILE] [--format html --output-dir DIR [--refresh N]]` renders a daily
-Markdown/JSON brief or a self-contained, regenerable `index.html` page.
+Markdown/JSON brief or a self-contained, regenerable `index.html` page with
+in-page search, platform filter, rank sparklines, date switcher and a
+`archive/<date>.html` history (use `--archive-all` to backfill every snapshot
+date). The page keeps filters and scroll position across refreshes and only
+reloads when the embedded data version changes.
 `schedule install|status|uninstall` wires the built-in OS scheduler (launchd on
 macOS, crontab on Linux) to fetch snapshots and refresh that page on a daily
 schedule, with no external automation service. `doctor --live` probes every
@@ -368,7 +375,7 @@ credentials are recommended; Threads requires `THREADS_ACCESS_TOKEN` (see `docto
 ## 测试
 
 ```bash
-python3 -IB tests/test_offline.py   # 107 项离线单测，不联网（适配器 + 错误码/重试 + 代理规则与 auto + 硬超时 + 聚类 + 快照 diff/深度对齐/清理 + 趋势/扩散 + 每日简报 + HTML 页面 + 定时调度 + live 探测策略 + CLI + 打包）
+python3 -IB tests/test_offline.py   # 110 项离线单测，不联网（适配器 + 错误码/重试 + 代理规则与 auto + 硬超时 + 聚类 + 快照 diff/深度对齐/清理 + 趋势/扩散 + 每日简报 + HTML 交互/sparkline/归档 + 定时调度 + live 探测策略 + CLI + 打包）
 ```
 
 ## 开源发布清单
@@ -377,7 +384,7 @@ python3 -IB tests/test_offline.py   # 107 项离线单测，不联网（适配�
 - [x] `README.md` / `SKILL.md`
 - [x] `.gitignore`
 - [x] 修改 `README.md` 与 `LICENSE` 中的 `<your-name>`（已替换为 `Axel-Labhub`）
-- [x] `git init && git add . && git commit`（v0.1.0 → v0.7.0，含 tag）
+- [x] `git init && git add . && git commit`（v0.1.0 → v0.8.0，含 tag）
 - [x] `pyproject.toml` + `social-hot` 命令入口（`pip install .` 可用）
 - [x] 在 GitHub 新建仓库并推送：https://github.com/Axel-Labhub/social-hot （公开，含全部分支、提交与 tag）
 

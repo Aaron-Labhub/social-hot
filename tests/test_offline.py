@@ -1147,7 +1147,7 @@ class BriefHtmlTests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertIn('id="topics"', html_text)
         self.assertIn("热度 +100.0%", html_text)
         self.assertIn("跨平台热议话题", html_text)
-        self.assertNotIn('http-equiv="refresh"', hot.render_brief_html(data))
+        self.assertNotIn('<meta http-equiv="refresh"', hot.render_brief_html(data))
 
     def test_brief_cli_html_output_dir(self):
         out_dir = os.path.join(self.tmp, "web")
@@ -1543,6 +1543,99 @@ class DeadlineTests(unittest.TestCase):
         finally:
             hot.ADAPTERS.clear()
             hot.ADAPTERS.update(original)
+
+
+class BriefV08Tests(_SnapshotFactoryMixin, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-v08-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self._build()
+
+    def _it(self, rank, title, heat=None):
+        return hot.item(rank, title, f"https://example.com/{rank}", heat=heat)
+
+    def _build(self):
+        self.write_snapshot("bilibili", "20261218T100000000000", "2026-12-18T10:00:00+08:00", [
+            self._it(1, "话题A", 1000), self._it(2, "话题B", 800), self._it(3, "话题C", 300)], limit=3)
+        self.write_snapshot("bilibili", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            self._it(1, "话题B", 900), self._it(2, "话题A", 1200), self._it(3, "话题D", 400)], limit=3)
+        self.write_snapshot("bilibili", "20261219T100000000000", "2026-12-19T10:00:00+08:00", [
+            self._it(1, "话题A", 1500), self._it(2, "话题B", 1000), self._it(3, "话题D", 450)], limit=3)
+        self.write_snapshot("weibo", "20261219T093000000000", "2026-12-19T09:30:00+08:00", [
+            self._it(1, "话题A", 9000)], limit=3)
+
+    def test_rank_history_and_sparkline(self):
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3)
+        bili = next(r for r in data["platforms"] if r["platform"] == "bilibili")
+        by_title = {it["title"]: it for it in bili["items"]}
+        self.assertEqual(by_title["话题A"]["rank_history"], [1, 2, 1])
+        self.assertEqual(by_title["话题B"]["rank_history"], [2, 1, 2])
+        self.assertEqual(by_title["话题D"]["rank_history"], [None, 3, 3])
+        self.assertEqual(hot._sparkline([1]), "")
+        self.assertIn("polyline", hot._sparkline([1, 2, 1]))
+        self.assertIn("排名轨迹：1 → 2 → 1", hot._sparkline([1, 2, 1]))
+
+        html_text = hot.render_brief_html(data, refresh=60)
+        self.assertIn('class="spark"', html_text)
+        self.assertIn("排名轨迹：1 → 2 → 1", html_text)
+        self.assertIn('id="toolbar"', html_text)
+        self.assertIn('id="q"', html_text)
+        self.assertIn('id="platform"', html_text)
+        self.assertIn('<option value="bilibili">B站</option>', html_text)
+        self.assertIn('id="filter-empty"', html_text)
+        self.assertIn('data-platforms="bilibili"', html_text)
+        self.assertIn("sessionStorage", html_text)
+        self.assertIn('property="og:title"', html_text)
+        self.assertIn('name="social-hot-generated"', html_text)
+        self.assertIn('<meta http-equiv="refresh" content="60">', html_text)
+
+    def test_archive_bundle_and_date_switcher(self):
+        out = os.path.join(self.tmp, "web")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            rc = hot.main(["brief", "--dir", self.tmp, "--date", "2026-12-19", "--top", "3",
+                           "--format", "html", "--output-dir", out, "--archive-all", "--refresh", "60"])
+        self.assertEqual(rc, 0)
+        index = os.path.join(out, "index.html")
+        for path in [index, os.path.join(out, "archive", "2026-12-18.html"),
+                     os.path.join(out, "archive", "2026-12-19.html"),
+                     os.path.join(out, "archive", "index.html"),
+                     os.path.join(out, "archive", "manifest.json")]:
+            self.assertTrue(os.path.exists(path), path)
+        with open(index, "r", encoding="utf-8") as fh:
+            root = fh.read()
+        self.assertEqual(root, buf.getvalue())
+        self.assertIn('href="archive/2026-12-18.html"', root)
+        self.assertIn('href="archive/index.html"', root)
+        with open(os.path.join(out, "archive", "2026-12-19.html"), "r", encoding="utf-8") as fh:
+            archived = fh.read()
+        self.assertIn('href="2026-12-18.html"', archived)
+        self.assertIn('href="../index.html"', archived)
+        self.assertIn("归档页", archived)
+        with open(os.path.join(out, "archive", "index.html"), "r", encoding="utf-8") as fh:
+            archive_index = fh.read()
+        self.assertIn("2026-12-18", archive_index)
+        self.assertIn("2026-12-19", archive_index)
+        self.assertIn("最新", archive_index)
+        with open(os.path.join(out, "archive", "manifest.json"), "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        self.assertEqual([e["date"] for e in manifest["entries"]], ["2026-12-18", "2026-12-19"])
+
+    def test_archive_without_archive_all(self):
+        out = os.path.join(self.tmp, "web2")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = hot.main(["brief", "--dir", self.tmp, "--date", "2026-12-19", "--top", "3",
+                           "--format", "html", "--output-dir", out])
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(os.path.join(out, "archive", "2026-12-19.html")))
+        self.assertFalse(os.path.exists(os.path.join(out, "archive", "2026-12-18.html")))
+        with open(os.path.join(out, "archive", "manifest.json"), "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        self.assertEqual([e["date"] for e in manifest["entries"]], ["2026-12-19"])
+        with open(os.path.join(out, "index.html"), "r", encoding="utf-8") as fh:
+            root = fh.read()
+        self.assertIn("历史归档", root)
+        self.assertIn('href="archive/index.html"', root)
 
 
 if __name__ == "__main__":

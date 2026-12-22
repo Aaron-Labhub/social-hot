@@ -49,7 +49,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -2000,6 +2000,51 @@ def render_trend_md(data: Dict[str, Any]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+_HISTORY_WINDOW = 12
+
+
+def _item_rank_history(directory: str, slug: str, as_of_key: Optional[str],
+                       window: int = _HISTORY_WINDOW) -> Dict[str, List[Optional[int]]]:
+    """Rank history (oldest → newest) for every item on the latest snapshot.
+
+    Missing snapshots are ``None`` so the sparkline shows gaps; ranks beyond the
+    window's shallowest snapshot are treated as missing (same rule as ``trend``).
+    """
+    snaps, _unreadable = _load_platform_snapshots(directory, slug, window, as_of_key)
+    if not snaps:
+        return {}
+    depths = [_snapshot_depth(snap) for _name, snap in snaps]
+    depth = min(depths) if depths and all(depths) else None
+    maps: List[Dict[str, Dict[str, Any]]] = []
+    for _name, snap in snaps:
+        keymap: Dict[str, Dict[str, Any]] = {}
+        for it in snap.get("items") or []:
+            if not isinstance(it, dict) or not _rank_within(it, depth):
+                continue
+            keymap.setdefault(_item_key(it), it)
+        maps.append(keymap)
+    out: Dict[str, List[Optional[int]]] = {}
+    for key in maps[-1]:
+        ranks: List[Optional[int]] = []
+        for keymap in maps:
+            it = keymap.get(key)
+            rank = it.get("rank") if it else None
+            ranks.append(rank if isinstance(rank, int) and rank > 0 else None)
+        out[key] = ranks
+    return out
+
+
+def _snapshot_dates(directory: str, platforms: Optional[List[str]] = None) -> List[str]:
+    """All snapshot dates (YYYYMMDD, ascending) present under the directory."""
+    root = os.path.expanduser(directory)
+    slugs = platforms or PLATFORM_ORDER
+    dates = set()
+    for slug in slugs:
+        for name in _snapshot_files(os.path.join(root, slug)):
+            dates.add(name[:8])
+    return sorted(dates)
+
+
 def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
                     platforms: Optional[List[str]] = None,
                     title: Optional[str] = None) -> Dict[str, Any]:
@@ -2036,6 +2081,12 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
         latest_results.append(snap)
     if not latest_results:
         raise ValueError(f"no snapshots found for {date_display} under {root}")
+
+    for r in latest_results:
+        history = _item_rank_history(root, r["platform"], date_key)
+        for it in r.get("items") or []:
+            if isinstance(it, dict):
+                it["rank_history"] = history.get(_item_key(it), [])
 
     cross = cluster_topics(latest_results)
     changes = diff_snapshots(directory, slugs, compare_to="prev", as_of=date_key)
@@ -2261,8 +2312,24 @@ ul.change-list{list-style:none;margin:0 0 8px;padding:0;display:grid;gap:4px;fon
 .tag.move{background:var(--accent-soft);color:var(--accent)}
 .note{color:var(--muted);font-size:13px}
 .empty{color:var(--muted);font-size:13px;margin:0}
+[hidden]{display:none!important}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+nav.dates{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;font-size:13px}
+nav.dates a{padding:3px 10px;border:1px solid var(--line);border-radius:999px;color:var(--muted)}
+nav.dates a:hover{color:var(--accent);border-color:var(--accent);text-decoration:none}
+nav.dates .current{color:var(--fg);font-weight:600;padding:3px 2px}
+nav.dates .archive-tag{font-size:11.5px;padding:1px 8px;border-radius:999px;background:var(--warn-soft);color:var(--warn)}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0 4px;padding:10px 12px;background:var(--card);border:1px solid var(--line);border-radius:12px;position:sticky;top:8px;z-index:5;box-shadow:0 2px 10px rgba(0,0,0,.05)}
+.toolbar input[type="search"],.toolbar select{font:inherit;font-size:14px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;min-width:0}
+.toolbar input[type="search"]{flex:1 1 220px}
+.toolbar select{flex:0 1 auto}
+.toolbar button{font:inherit;font-size:13px;color:var(--muted);background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:6px 10px;cursor:pointer}
+.toolbar button:hover{color:var(--accent);border-color:var(--accent)}
+.result-count{font-size:12px;color:var(--muted);margin-left:auto}
+.spark{display:inline-block;vertical-align:middle;margin-left:6px;color:var(--accent);opacity:.85;flex:none}
+section{scroll-margin-top:64px}
 footer{margin-top:36px;padding-top:14px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
-@media (max-width:600px){.wrap{padding:18px 14px 40px}h1{font-size:21px}}
+@media (max-width:600px){.wrap{padding:18px 14px 40px}h1{font-size:21px}.toolbar{position:static}.toolbar input[type="search"]{flex-basis:100%}.result-count{margin-left:0}}
 """
 
 
@@ -2285,11 +2352,231 @@ def _html_link(title: Any, url: Any) -> str:
     return text
 
 
-def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
+def _search_text(*parts: Any) -> str:
+    chunks = []
+    for part in parts:
+        if part is None:
+            continue
+        text = str(part).strip()
+        if text:
+            chunks.append(text)
+    return re.sub(r"\s+", " ", " ".join(chunks)).lower()[:1500]
+
+
+def _sparkline(ranks: Any, width: int = 64, height: int = 18) -> str:
+    """Inline SVG sparkline of rank history (rank 1 at the top; gaps allowed)."""
+    if not isinstance(ranks, list):
+        return ""
+    points = [(i, r) for i, r in enumerate(ranks) if isinstance(r, int) and r > 0]
+    if len(points) < 2:
+        return ""
+    n = len(ranks)
+    lo = min(r for _i, r in points)
+    hi = max(r for _i, r in points)
+    if hi == lo:
+        hi = lo + 1
+    pad = 2.0
+    span_x = max(1, n - 1)
+
+    def px(i: int) -> float:
+        return pad + (width - 2 * pad) * (i / span_x)
+
+    def py(rank: int) -> float:
+        return pad + (height - 2 * pad) * ((rank - lo) / (hi - lo))
+
+    segments: List[List[Tuple[float, float]]] = []
+    current: List[Tuple[float, float]] = []
+    for i, rank in enumerate(ranks):
+        if isinstance(rank, int) and rank > 0:
+            current.append((px(i), py(rank)))
+        elif current:
+            segments.append(current)
+            current = []
+    if current:
+        segments.append(current)
+    shapes: List[str] = []
+    for seg in segments:
+        if len(seg) >= 2:
+            pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+            shapes.append(
+                f'<polyline points="{pts}" fill="none" stroke="currentColor" stroke-width="1.5" '
+                'stroke-linecap="round" stroke-linejoin="round"/>'
+            )
+    last_i, last_r = points[-1]
+    shapes.append(f'<circle cx="{px(last_i):.1f}" cy="{py(last_r):.1f}" r="1.8" fill="currentColor"/>')
+    label = " → ".join(str(r) for _i, r in points)
+    return (
+        f'<svg class="spark" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+        f'role="img" aria-label="排名轨迹 {_esc(label)}"><title>排名轨迹：{_esc(label)}</title>'
+        + "".join(shapes) + "</svg>"
+    )
+
+
+_BRIEF_JS = r"""
+(function () {
+  var html = document.documentElement;
+  html.classList.add("js");
+  var metaRefresh = document.querySelector('meta[http-equiv="refresh"]');
+  if (metaRefresh && metaRefresh.parentNode) metaRefresh.parentNode.removeChild(metaRefresh);
+  var REFRESH = __REFRESH__;
+  var GENERATED = __GENERATED__;
+  var KEY = "social-hot:" + __DATE__;
+  var qEl = document.getElementById("q");
+  var platEl = document.getElementById("platform");
+  var countEl = document.getElementById("result-count");
+  var emptyEl = document.getElementById("filter-empty");
+  var toolbar = document.getElementById("toolbar");
+  if (toolbar) toolbar.hidden = false;
+
+  function loadState() {
+    try { return JSON.parse(sessionStorage.getItem(KEY) || "{}") || {}; } catch (e) { return {}; }
+  }
+  function saveState() {
+    try {
+      sessionStorage.setItem(KEY, JSON.stringify({
+        q: qEl ? qEl.value : "", p: platEl ? platEl.value : "",
+        y: window.scrollY || window.pageYOffset || 0, g: GENERATED
+      }));
+    } catch (e) {}
+  }
+  var state = loadState();
+
+  function applyFilters() {
+    if (!qEl || !platEl) return;
+    var q = (qEl.value || "").trim().toLowerCase();
+    var plat = platEl.value || "";
+    var shown = 0, total = 0;
+    var items = document.querySelectorAll(".filter-item");
+    for (var i = 0; i < items.length; i++) {
+      var el = items[i];
+      total++;
+      var group = el.closest ? el.closest(".filter-group") : null;
+      var plats = (el.getAttribute("data-platforms") || (group && group.getAttribute("data-platforms")) || "").split(",");
+      var platOk = !plat || plats.indexOf(plat) !== -1;
+      var hay = ((group && group.getAttribute("data-search")) || "") + " " + (el.getAttribute("data-search") || "");
+      var textOk = !q || hay.toLowerCase().indexOf(q) !== -1;
+      var vis = platOk && textOk;
+      el.hidden = !vis;
+      if (vis) shown++;
+    }
+    var groups = document.querySelectorAll(".filter-group");
+    for (var j = 0; j < groups.length; j++) {
+      var grp = groups[j];
+      var its = grp.querySelectorAll(".filter-item");
+      var any = false;
+      for (var k = 0; k < its.length; k++) { if (!its[k].hidden) { any = true; break; } }
+      grp.hidden = !any;
+      if (!any) { for (var m = 0; m < its.length; m++) its[m].hidden = true; }
+    }
+    if (countEl) countEl.textContent = (q || plat) ? ("显示 " + shown + " / " + total + " 条") : "";
+    if (emptyEl) emptyEl.hidden = shown !== 0;
+  }
+
+  function resetFilters() {
+    if (qEl) qEl.value = "";
+    if (platEl) platEl.value = "";
+    applyFilters();
+    saveState();
+  }
+
+  if (qEl && platEl) {
+    qEl.value = state.q || "";
+    platEl.value = state.p || "";
+    var clearBtn = document.getElementById("clear-filters");
+    if (clearBtn) clearBtn.addEventListener("click", resetFilters);
+    qEl.addEventListener("input", function () { applyFilters(); saveState(); });
+    platEl.addEventListener("change", function () { applyFilters(); saveState(); });
+    qEl.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") { qEl.value = ""; applyFilters(); saveState(); }
+    });
+    applyFilters();
+    if (state.g === GENERATED && state.y) {
+      try { window.scrollTo(0, state.y); } catch (e) {}
+    }
+  }
+
+  window.addEventListener("pagehide", saveState);
+  window.addEventListener("beforeunload", saveState);
+
+  if (REFRESH && REFRESH > 0) {
+    setInterval(function () {
+      if (document.hidden) return;
+      var active = document.activeElement;
+      if (active && (active.tagName === "INPUT" || active.tagName === "SELECT" || active.tagName === "TEXTAREA")) return;
+      saveState();
+      if (window.fetch) {
+        fetch(window.location.href, { cache: "no-store" }).then(function (resp) {
+          return resp.text();
+        }).then(function (text) {
+          var m = text.match(/name="social-hot-generated" content="([^"]*)"/);
+          if (!m || m[1] !== GENERATED) window.location.reload();
+        }).catch(function () { window.location.reload(); });
+      } else {
+        window.location.reload();
+      }
+    }, REFRESH * 1000);
+  }
+})();
+"""
+
+
+def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
+                      dates: Optional[List[str]] = None, archive_mode: bool = False) -> str:
     """Render the daily brief as a self-contained, regenerable HTML page."""
     s = data["summary"]
     top = data.get("top") or 0
     refresh_tag = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh and refresh > 0 else ""
+
+    current_date = data.get("date")
+    date_nav_html = ""
+    if dates:
+        dates_sorted = sorted({str(d) for d in dates if d} | ({str(current_date)} if current_date else set()))
+        prev_date = next_date = None
+        if current_date in dates_sorted:
+            idx = dates_sorted.index(current_date)
+            if idx > 0:
+                prev_date = dates_sorted[idx - 1]
+            if idx < len(dates_sorted) - 1:
+                next_date = dates_sorted[idx + 1]
+
+        def date_href(value: str) -> str:
+            return f"{value}.html" if archive_mode else f"archive/{value}.html"
+
+        date_parts: List[str] = []
+        if archive_mode:
+            date_parts.append('<a href="../index.html">最新一期</a>')
+        if prev_date:
+            date_parts.append(f'<a href="{_esc(date_href(prev_date))}" rel="prev">‹ {_esc(prev_date[5:])}</a>')
+        date_parts.append(f'<span class="current">{_esc(current_date or "")}</span>')
+        if next_date:
+            date_parts.append(f'<a href="{_esc(date_href(next_date))}" rel="next">{_esc(next_date[5:])} ›</a>')
+        date_parts.append(f'<a href="{"index.html" if archive_mode else "archive/index.html"}">历史归档</a>')
+        if archive_mode:
+            date_parts.append('<span class="archive-tag">归档页</span>')
+        date_nav_html = f'<nav class="dates" aria-label="日期切换">{"".join(date_parts)}</nav>\n'
+
+    description = (
+        f"{data.get('date', '')} 热点简报：收录 {s['platforms_included']}/{s['platforms_total']} 个平台、"
+        f"{s['items_total']} 条；跨平台热议 {s['cross_platform_topics']} 组，新上榜 {s['new_items']}、"
+        f"掉榜 {s['dropped_items']}、排名变化 {s['moved_items']}。"
+    )
+    platform_options = ['<option value="">全部平台</option>']
+    included_slugs = [r.get("platform") for r in data.get("platforms", [])]
+    for slug, name, _kind, _note in PLATFORMS:
+        if slug in included_slugs:
+            platform_options.append(f'<option value="{_esc(slug)}">{_esc(name)}</option>')
+    for slug in included_slugs:
+        if slug and slug not in PLATFORM_NAMES:
+            platform_options.append(f'<option value="{_esc(slug)}">{_esc(slug)}</option>')
+    toolbar_html = (
+        '<div class="toolbar" id="toolbar" hidden>'
+        '<input type="search" id="q" placeholder="搜索话题 / 关键词…" aria-label="搜索话题" autocomplete="off">'
+        f'<select id="platform" aria-label="按平台筛选">{"".join(platform_options)}</select>'
+        '<button type="button" id="clear-filters">清除</button>'
+        '<span class="result-count" id="result-count" aria-live="polite"></span>'
+        "</div>\n"
+        '<p class="empty" id="filter-empty" hidden>当前筛选条件下没有匹配的条目。</p>\n'
+    )
 
     stats = [
         ("跨平台热议", s["cross_platform_topics"]),
@@ -2316,14 +2603,19 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
             badges = "".join(
                 f'<span class="badge">{_esc(m["name"])} #{_esc(m["rank"])}</span>' for m in best.values()
             )
+            plats = ",".join(dict.fromkeys(m["platform"] for m in c["members"]))
+            group_search = _search_text(c["topic"], *[f'{m["name"]} {m["title"]}' for m in c["members"]])
             members = "".join(
-                '<li><span class="member-plat">{} #{}</span>{}<span class="heat">{}</span></li>'.format(
+                '<li class="filter-item" data-platforms="{}" data-search="{}">'
+                '<span class="member-plat">{} #{}</span>{}<span class="heat">{}</span></li>'.format(
+                    _esc(m["platform"]), _esc(_search_text(m["title"], m.get("heat_label"))),
                     _esc(m["name"]), _esc(m["rank"]), _html_link(m["title"], m.get("url")),
                     _esc(m.get("heat_label") or ""))
                 for m in c["members"]
             )
             cross_parts.append(
-                f'<div class="card"><div class="topic">{_esc(c["topic"])}</div>'
+                f'<div class="card filter-group" data-platforms="{_esc(plats)}" '
+                f'data-search="{_esc(group_search)}"><div class="topic">{_esc(c["topic"])}</div>'
                 f'<div class="badges">{badges}</div><ul class="members">{members}</ul></div>'
             )
         cross_html = "".join(cross_parts)
@@ -2337,20 +2629,29 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
             continue
         rows = []
         for it in r["new"]:
-            rows.append(f'<li><span class="tag">新上榜</span>#{_esc(it["rank"])} {_html_link(it["title"], it.get("url"))}</li>')
+            rows.append(
+                f'<li class="filter-item" data-search="{_esc(_search_text("新上榜", it["title"]))}">'
+                f'<span class="tag">新上榜</span>#{_esc(it["rank"])} {_html_link(it["title"], it.get("url"))}</li>'
+            )
         for it in r["dropped"]:
-            rows.append(f'<li><span class="tag drop">掉榜</span>原 #{_esc(it["prev_rank"])} {_html_link(it["title"], it.get("url"))}</li>')
+            rows.append(
+                f'<li class="filter-item" data-search="{_esc(_search_text("掉榜", it["title"]))}">'
+                f'<span class="tag drop">掉榜</span>原 #{_esc(it["prev_rank"])} {_html_link(it["title"], it.get("url"))}</li>'
+            )
         moved = r["moved"][:top] if top else r["moved"]
         for it in moved:
             arrow = "↑" if it["delta"] > 0 else "↓"
             rows.append(
-                f'<li><span class="tag move">{arrow}{abs(int(it["delta"]))}</span>'
+                f'<li class="filter-item" data-search="{_esc(_search_text(it["title"]))}">'
+                f'<span class="tag move">{arrow}{abs(int(it["delta"]))}</span>'
                 f'#{_esc(it["prev_rank"])} → #{_esc(it["rank"])} {_html_link(it["title"], it.get("url"))}</li>'
             )
         depth_badge = (f'<span class="badge plain">{_esc(_depth_note(r))}</span>'
                        if r.get("truncated") else "")
         change_parts.append(
-            f'<div class="card change-group"><div class="change-title">{_esc(r["name"])} '
+            f'<div class="card change-group filter-group" data-platforms="{_esc(r["platform"])}" '
+            f'data-search="{_esc(_search_text(r["name"], r["platform"]))}">'
+            f'<div class="change-title">{_esc(r["name"])} '
             f'<span class="badge plain">{_esc(r["platform"])}</span>{depth_badge}</div>'
             f'<ul class="change-list">{"".join(rows)}</ul></div>'
         )
@@ -2369,8 +2670,11 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
                     f'<span class="step"><b>{_esc(o["name"])}</b> #{_esc(o["rank"])}'
                     f'<span class="t">{_esc(_short_time(o["first_seen"]))}</span></span>'
                 )
+            plats = ",".join(dict.fromkeys(o["platform"] for o in c["order"]))
+            search = _search_text(c["topic"], *[f'{o["name"]} {o["title"]}' for o in c["order"]])
             diff_parts.append(
-                f'<div class="card"><div class="topic">{_esc(c["topic"])}</div>'
+                f'<div class="card filter-item" data-platforms="{_esc(plats)}" data-search="{_esc(search)}">'
+                f'<div class="topic">{_esc(c["topic"])}</div>'
                 f'<div class="meta">{_esc(c["platform_count"])} 平台 · 跨 {_esc(_fmt_span(c["span_minutes"]))}</div>'
                 f'<div class="steps">{"".join(steps)}</div></div>'
             )
@@ -2381,11 +2685,11 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
     persistent_rows = []
     for r in data["trend"]["platforms"]:
         for p in r.get("persistent") or []:
-            persistent_rows.append((r["name"], p))
-    persistent_rows.sort(key=lambda x: (-x[1]["streak"], x[1].get("rank") if isinstance(x[1].get("rank"), int) else 999))
+            persistent_rows.append((r["platform"], r["name"], p))
+    persistent_rows.sort(key=lambda x: (-x[2]["streak"], x[2].get("rank") if isinstance(x[2].get("rank"), int) else 999))
     if persistent_rows:
         body_rows = []
-        for pname, p in persistent_rows:
+        for pslug, pname, p in persistent_rows:
             delta = p.get("rank_delta")
             if delta:
                 cls = "up" if delta > 0 else "down"
@@ -2393,15 +2697,17 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
                 delta_html = f'<span class="{cls}">{arrow}{abs(int(delta))}</span>'
             else:
                 delta_html = '<span class="note">—</span>'
+            row_search = _search_text(pname, p.get("title"), "持续在榜")
             body_rows.append(
-                f'<tr><td>{_esc(pname)}</td><td>#{_esc(p["rank"])}</td>'
+                f'<tr class="filter-item" data-platforms="{_esc(pslug)}" data-search="{_esc(row_search)}">'
+                f'<td>{_esc(pname)}</td><td>#{_esc(p["rank"])}</td>'
                 f'<td>{_html_link(p["title"], p.get("url"))}</td>'
                 f'<td>连续 {_esc(p["streak"])} 次</td>'
                 f'<td>{_esc(p["appearances"])}/{_esc(p["snapshots_total"])} 份</td>'
                 f'<td>{delta_html}</td></tr>'
             )
         persistent_html = (
-            '<div class="scroll"><table><thead><tr><th>平台</th><th>排名</th><th>话题</th>'
+            '<div class="scroll filter-group"><table><thead><tr><th>平台</th><th>排名</th><th>话题</th>'
             '<th>连续在榜</th><th>在榜份数</th><th>排名变化</th></tr></thead><tbody>'
             + "".join(body_rows) + "</tbody></table></div>"
         )
@@ -2412,11 +2718,12 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
     for r in data["trend"]["platforms"]:
         for p in r.get("rising") or []:
             rising_rows.append((0 if p["basis"] == "heat" else 1,
-                                p.get("heat_growth_pct") or 0.0, p.get("rank_delta") or 0, r["name"], p))
+                                p.get("heat_growth_pct") or 0.0, p.get("rank_delta") or 0,
+                                r["platform"], r["name"], p))
     rising_rows.sort(key=lambda x: (x[0], -x[1], -x[2]))
     if rising_rows:
         body_rows = []
-        for basis, _pct, _delta, pname, p in rising_rows:
+        for basis, _pct, _delta, pslug, pname, p in rising_rows:
             if basis == 0:
                 change_html = f'<span class="up">热度 +{_esc(p["heat_growth_pct"])}%</span>'
                 detail = f'{_fmt_num(p["first_heat"])} → {_fmt_num(p["heat"])}'
@@ -2425,12 +2732,14 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
             else:
                 change_html = f'<span class="up">排名 ↑{_esc(p["rank_delta"])}</span>'
                 detail = f'#{_esc(p["first_rank"])} → #{_esc(p["rank"])}（无热度值）'
+            row_search = _search_text(pname, p.get("title"), detail)
             body_rows.append(
-                f'<tr><td>{_esc(pname)}</td><td>{_html_link(p["title"], p.get("url"))}</td>'
+                f'<tr class="filter-item" data-platforms="{_esc(pslug)}" data-search="{_esc(row_search)}">'
+                f'<td>{_esc(pname)}</td><td>{_html_link(p["title"], p.get("url"))}</td>'
                 f'<td>{change_html}</td><td class="note">{_esc(detail)}</td></tr>'
             )
         rising_html = (
-            '<div class="scroll"><table><thead><tr><th>平台</th><th>话题</th><th>变化</th><th>详情</th>'
+            '<div class="scroll filter-group"><table><thead><tr><th>平台</th><th>话题</th><th>变化</th><th>详情</th>'
             '</tr></thead><tbody>' + "".join(body_rows) + "</tbody></table></div>"
         )
     else:
@@ -2442,11 +2751,17 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
         items = r.get("items") or []
         items = items[:top] if top else items
         lis = []
+        card_search = _search_text(r["name"], r["platform"])
         for it in items:
             heat = it.get("heat_label") or (f"heat {it['heat']}" if it.get("heat") is not None else "")
-            lis.append(f'<li>{_html_link(it["title"], it.get("url"))} <span class="heat">{_esc(heat)}</span></li>')
+            spark = _sparkline(it.get("rank_history"))
+            lis.append(
+                f'<li class="filter-item" data-search="{_esc(_search_text(it.get("title"), heat))}">'
+                f'{_html_link(it["title"], it.get("url"))} <span class="heat">{_esc(heat)}</span>{spark}</li>'
+            )
         plat_cards.append(
-            f'<div class="plat-card"><div class="plat-head"><span class="plat-name">{_esc(r["name"])} '
+            f'<div class="plat-card filter-group" data-platforms="{_esc(r["platform"])}" '
+            f'data-search="{_esc(card_search)}"><div class="plat-head"><span class="plat-name">{_esc(r["name"])} '
             f'<span class="badge plain">{_esc(r["platform"])}</span></span>'
             f'<span class="plat-time">{_esc(_short_time(r.get("snapshot_at")))}</span></div>'
             f'<ol class="ranked">{"".join(lis)}</ol></div>'
@@ -2463,15 +2778,30 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
     notes.append('<p class="note">热度口径各平台不同（热度 / 播放 / 搜索人数 / 无热度值），不可跨平台比较数值。</p>')
     notes.append('<p class="note">新上榜 / 掉榜按两次快照的共同深度截断后比较，避免榜单条数变化被误判为名次变化。</p>')
     notes.append('<p class="note">跨平台聚类、扩散顺序与趋势均为启发式结果，引用前请核对原始标题与链接。</p>')
+    notes.append('<p class="note">各平台榜单中的小折线为近 12 份快照的排名轨迹（越靠上排名越高；断点表示该份快照未上榜）。</p>')
 
-    refresh_note = f" · 页面每 {int(refresh)} 秒自动刷新" if refresh and refresh > 0 else ""
-    generated = _esc(data["generated_at"])
+    refresh_note = (f" · 页面每 {int(refresh)} 秒自动刷新（保持筛选与滚动位置）"
+                    if refresh and refresh > 0 else "")
+    generated_raw = str(data["generated_at"])
+    generated = _esc(generated_raw)
     title = _esc(data["title"])
+    script = (_BRIEF_JS
+              .replace("__REFRESH__", str(int(refresh) if refresh and refresh > 0 else 0))
+              .replace("__GENERATED__", json.dumps(generated_raw))
+              .replace("__DATE__", json.dumps(str(data.get("date") or ""))))
+    meta_head = (
+        f'<meta name="description" content="{_esc(description)}">\n'
+        f'<meta name="social-hot-generated" content="{generated}">\n'
+        f'<meta property="og:title" content="{title}">\n'
+        f'<meta property="og:description" content="{_esc(description)}">\n'
+        '<meta property="og:type" content="website">\n'
+    )
     return (
         "<!DOCTYPE html>\n"
         '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"{refresh_tag}\n"
+        f"{meta_head}"
         f"<title>{title}</title>\n<style>{_BRIEF_CSS}</style>\n</head>\n<body>\n"
         '<div class="wrap">\n'
         '<header class="top">\n'
@@ -2480,9 +2810,11 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
         f'<p class="meta">日期 {_esc(data["date"])} · 生成时间 {generated} · '
         f'收录 {_esc(s["platforms_included"])}/{_esc(s["platforms_total"])} 个平台 · '
         f'共 {_esc(s["items_total"])} 条</p>\n'
-        '<nav class="toc"><a href="#topics">跨平台热议</a><a href="#changes">新上榜与变化</a>'
+        '<nav class="toc" aria-label="页面导航"><a href="#topics">跨平台热议</a><a href="#changes">新上榜与变化</a>'
         '<a href="#trend">趋势亮点</a><a href="#platforms">各平台榜单</a><a href="#notes">数据说明</a></nav>\n'
+        f"{date_nav_html}"
         "</header>\n"
+        f"{toolbar_html}"
         f'<div class="stats">{stat_html}</div>\n'
         f'<section id="topics"><h2>跨平台热议话题 <span class="count">{len(data["cross_platform"])} 组</span></h2>{cross_html}</section>\n'
         f'<section id="changes"><h2>新上榜与排名变化 <span class="count">较上一份快照</span></h2>{changes_html}</section>\n'
@@ -2494,8 +2826,147 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
         f'<section id="platforms"><h2>各平台 Top {_esc(top)}</h2>{platforms_html}</section>\n'
         f'<section id="notes"><h2>数据说明</h2>{"".join(notes)}</section>\n'
         f'<footer>由 social-hot v{_esc(__version__)} 生成 · 快照目录 {_esc(data["dir"])} · 生成于 {generated}{refresh_note}</footer>\n'
+        f"</div>\n<script>{script}</script>\n</body>\n</html>\n"
+    )
+
+
+_ARCHIVE_MANIFEST = "manifest.json"
+
+
+def _manifest_entry(data: Dict[str, Any]) -> Dict[str, Any]:
+    s = data["summary"]
+    return {
+        "date": data["date"],
+        "title": data["title"],
+        "generated_at": data["generated_at"],
+        "platforms_included": s["platforms_included"],
+        "platforms_total": s["platforms_total"],
+        "items_total": s["items_total"],
+        "cross_platform_topics": s["cross_platform_topics"],
+        "new_items": s["new_items"],
+        "dropped_items": s["dropped_items"],
+        "moved_items": s["moved_items"],
+        "persistent_items": s["persistent_items"],
+        "rising_items": s["rising_items"],
+    }
+
+
+def _load_archive_manifest(archive_dir: str) -> Dict[str, Dict[str, Any]]:
+    path = os.path.join(archive_dir, _ARCHIVE_MANIFEST)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    entries = payload.get("entries") if isinstance(payload, dict) else payload
+    out: Dict[str, Dict[str, Any]] = {}
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("date"):
+                out[str(entry["date"])] = entry
+    return out
+
+
+def _save_archive_manifest(archive_dir: str, entries: Dict[str, Dict[str, Any]]) -> str:
+    os.makedirs(archive_dir, exist_ok=True)
+    path = os.path.join(archive_dir, _ARCHIVE_MANIFEST)
+    payload = {"updated_at": now_iso(), "entries": [entries[k] for k in sorted(entries)]}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return path
+
+
+def render_archive_index(entries: List[Dict[str, Any]], latest_date: Optional[str] = None) -> str:
+    """Render the archive landing page listing every brief date."""
+    ordered = sorted(entries, key=lambda x: str(x.get("date") or ""), reverse=True)
+    rows = []
+    for e in ordered:
+        date = str(e.get("date") or "")
+        latest_badge = ' <span class="badge">最新</span>' if latest_date and date == latest_date else ""
+        rows.append(
+            f'<tr><td><a href="{_esc(date)}.html">{_esc(date)}</a>{latest_badge}</td>'
+            f'<td>{_esc(e.get("generated_at") or "-")}</td>'
+            f'<td>{_esc(e.get("platforms_included", "-"))}/{_esc(e.get("platforms_total", "-"))}</td>'
+            f'<td>{_esc(e.get("items_total", "-"))}</td>'
+            f'<td>{_esc(e.get("cross_platform_topics", "-"))}</td>'
+            f'<td>{_esc(e.get("new_items", "-"))}</td>'
+            f'<td>{_esc(e.get("dropped_items", "-"))}</td></tr>'
+        )
+    body = "".join(rows) or '<tr><td colspan="7" class="note">暂无归档。</td></tr>'
+    desc = f"social-hot 每日热点简报历史归档，共 {len(ordered)} 期。"
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>每日热点简报 · 历史归档</title>\n"
+        f'<meta name="description" content="{_esc(desc)}">\n'
+        f"<style>{_BRIEF_CSS}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
+        '<header class="top"><p class="eyebrow">social-hot · 历史归档</p>\n'
+        "<h1>每日热点简报 · 历史归档</h1>\n"
+        f'<p class="meta">共 {len(ordered)} 期 · 点击日期查看当日简报 · '
+        '<a href="../index.html">← 返回最新一期</a></p></header>\n'
+        '<div class="scroll"><table><thead><tr><th>日期</th><th>生成时间</th><th>平台</th><th>条数</th>'
+        "<th>跨平台热议</th><th>新上榜</th><th>掉榜</th></tr></thead><tbody>"
+        + body + "</tbody></table></div>\n"
+        f'<footer>由 social-hot v{_esc(__version__)} 生成 · 生成于 {_esc(now_iso())}</footer>\n'
         "</div>\n</body>\n</html>\n"
     )
+
+
+def write_brief_html_bundle(out_dir: str, data: Dict[str, Any], *, refresh: int = 0,
+                            archive_all: bool = False, directory: Optional[str] = None,
+                            top: int = 5, platforms: Optional[List[str]] = None,
+                            title: Optional[str] = None) -> Dict[str, Any]:
+    """Write index.html plus archive/<date>.html, manifest.json and archive/index.html."""
+    out_root = os.path.abspath(os.path.expanduser(out_dir))
+    archive_dir = os.path.join(out_root, "archive")
+    os.makedirs(archive_dir, exist_ok=True)
+    manifest = _load_archive_manifest(archive_dir)
+
+    datas: Dict[str, Dict[str, Any]] = {data["date"]: data}
+    if archive_all and directory:
+        for date_key in _snapshot_dates(directory, platforms):
+            date_display = _format_date_key(date_key)
+            if date_display in datas:
+                continue
+            try:
+                datas[date_display] = brief_snapshots(
+                    directory, date=date_display, top=top, platforms=platforms, title=title)
+            except ValueError:
+                continue
+    for date_display, item_data in datas.items():
+        manifest[date_display] = _manifest_entry(item_data)
+
+    dates = sorted({d for d in manifest
+                    if os.path.exists(os.path.join(archive_dir, f"{d}.html"))} | set(datas.keys()))
+    written_archives: List[str] = []
+    for date_display in sorted(datas.keys()):
+        page = render_brief_html(datas[date_display], refresh=refresh, dates=dates, archive_mode=True)
+        path = os.path.join(archive_dir, f"{date_display}.html")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(page)
+        written_archives.append(path)
+
+    root_page = render_brief_html(data, refresh=refresh, dates=dates, archive_mode=False)
+    index_path = os.path.join(out_root, "index.html")
+    with open(index_path, "w", encoding="utf-8") as fh:
+        fh.write(root_page)
+
+    manifest_path = _save_archive_manifest(archive_dir, manifest)
+    archive_index = os.path.join(archive_dir, "index.html")
+    with open(archive_index, "w", encoding="utf-8") as fh:
+        fh.write(render_archive_index(list(manifest.values()), latest_date=data["date"]))
+    return {
+        "index": index_path,
+        "archive": os.path.join(archive_dir, f"{data['date']}.html"),
+        "archives": written_archives,
+        "archive_index": archive_index,
+        "manifest": manifest_path,
+        "dates": dates,
+        "html": root_page,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -3252,6 +3723,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                               "social-hot-每日简报-<date>.md/.json otherwise")
     p_brief.add_argument("--refresh", type=int, default=0,
                          help="With --format html: auto-refresh the page every N seconds (0 = off)")
+    p_brief.add_argument("--archive-all", action="store_true",
+                         help="With --format html --output-dir: also render archive pages for every snapshot date")
     p_brief.add_argument("--format", choices=["markdown", "json", "html"], default="markdown")
     p_brief.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
@@ -3402,6 +3875,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         except ValueError as exc:
             print(f"brief: {exc}", file=sys.stderr)
             return 2
+        if args.format == "html" and args.output_dir and not args.output:
+            try:
+                bundle = write_brief_html_bundle(
+                    args.output_dir, data, refresh=args.refresh, archive_all=args.archive_all,
+                    directory=args.dir, top=args.top, platforms=slugs, title=args.title or None)
+            except OSError as exc:
+                print(f"brief: cannot write {args.output_dir}: {exc}", file=sys.stderr)
+                return 2
+            print(f"[social-hot] wrote brief to {bundle['index']} "
+                  f"(archive: {bundle['archive_index']})", file=sys.stderr)
+            html_text = bundle["html"]
+            sys.stdout.write(html_text if html_text.endswith("\n") else html_text + "\n")
+            return 0
         if args.format == "json":
             text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
         elif args.format == "html":

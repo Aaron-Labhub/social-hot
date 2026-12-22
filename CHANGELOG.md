@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0 (2026-12-22)
+
+- HTML page interactions (all inline, no external dependencies): search box (`#q`), platform filter (`#platform`), result counter and clear button; filters apply across cross-platform topics, change lists, diffusion cards, persistent/rising tables and per-platform Top lists
+- Rank sparklines: `brief` attaches `rank_history` (last 12 snapshots, missing snapshots as `null`, depth-aligned) to each item and the HTML renders a tiny inline SVG sparkline with a "排名轨迹：1 → 2 → 1" tooltip
+- Refresh without losing context: the static page still carries `<meta http-equiv="refresh">` for no-JS clients; with JS the page removes it, saves search/platform/scroll state in `sessionStorage`, restores filters and scroll position, skips refreshing while an input is focused or the tab is hidden, and reloads only when the embedded `social-hot-generated` version changed (falls back to reload when `fetch` is unavailable, e.g. `file://`)
+- History archive: `brief --format html --output-dir DIR` now writes `DIR/index.html` plus `DIR/archive/<date>.html`, `DIR/archive/manifest.json` and a generated `DIR/archive/index.html`; every page has a date switcher (previous/next date, "历史归档", and "最新一期" on archive pages)
+- Added `brief --archive-all`: when writing the HTML bundle, also render archive pages for every snapshot date (one-time backfill; daily runs archive the current date automatically)
+- SEO/share/accessibility: description + Open Graph meta tags, `aria-label` on navigation/filters, `aria-live` result counter, `:focus-visible` outlines, mobile toolbar layout
+- Tests: 110 offline tests (sparkline/rank history, filter attributes, refresh state script, archive bundle/date switcher/backfill, archive index)
+- Docs: README / SKILL.md updated
+
 ## 0.7.0 (2026-12-22)
 
 - Snapshot depth alignment: snapshots now record `limit`; `diff` compares only ranks both snapshots could observe (`depth` / `truncated` in JSON, "按共同深度 #1–N 对比" notes in Markdown/HTML), and `trend` / `topic_diffusion` cap each platform's window to its shallowest snapshot. Fixes the 5→10 item artifact where ranks 6–10 were reported as new entries (49 → 10 in the 2026-12-21 sample data)
