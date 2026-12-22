@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0 (2026-12-22)
+
+- Snapshot depth alignment: snapshots now record `limit`; `diff` compares only ranks both snapshots could observe (`depth` / `truncated` in JSON, "按共同深度 #1–N 对比" notes in Markdown/HTML), and `trend` / `topic_diffusion` cap each platform's window to its shallowest snapshot. Fixes the 5→10 item artifact where ranks 6–10 were reported as new entries (49 → 10 in the 2026-12-21 sample data)
+- Added `--proxy auto`: resolves the system proxy (macOS `scutil --proxy` → `HTTPS_PROXY`/`HTTP_PROXY` → probe local ports 7897/7890/1087/10809) and applies `intl=<proxy>,cn=direct`; rule values may also be `auto` (e.g. `intl=auto`); `doctor` and `doctor --live` show the resolved proxy and its source
+- `--proxy` is now accepted after every subcommand (previously only before the subcommand and after `fetch`)
+- `schedule install --proxy RULES` embeds the proxy flag into the scheduled fetch command (launchd plist / crontab block); scheduled jobs do not inherit shell proxy variables
+- Hard per-platform time budget: requests run in a daemon worker with a strict wall-clock limit (normal fetch `timeout + 5s`, `doctor --live` exactly `timeout`), so a slow/trickling server cannot stall the batch; Xiaohongshu's adapter floor lowered from 25s to 20s and still bounded by the budget
+- YouTube: detects that the public `/feed/trending` page now redirects to Home and returns a clear `missing_token` error pointing to `YOUTUBE_API_KEY` (official `mostPopular` API) instead of `parse_error`
+- Reddit: public `hot.json` 403/429 errors now include a hint to configure `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` (free script app) for OAuth
+- X: getdaytrends fallback now requests the country-specific page for `--region` (e.g. `/united-states/`), supports the 2026 ranking markup, and no longer leaks another region's trends
+- Data quality: `heat=0` placeholders (pinned/promoted entries) are treated as missing instead of rendering "热度 0"; `_fmt_span` formats hours/days instead of raw minutes (e.g. "跨 2 小时", "跨 1 天 1 小时")
+- Tests: 107 offline tests (depth alignment, proxy auto, hard deadline, heat zero, getdaytrends markup, YouTube/Reddit hints, schedule proxy, CLI)
+- Docs: README / SKILL.md updated
+
 ## 0.6.0 (2026-12-22)
 
 - Added `brief --format html [--output-dir DIR] [--refresh N]`: renders the daily brief as a self-contained, regenerable HTML page (`DIR/index.html`, inline CSS, light/dark themes, all dynamic text HTML-escaped, non-http(s) URLs never become `href`); the same file is overwritten on every run so it can serve as an always-current dashboard; `--refresh N` embeds a meta refresh

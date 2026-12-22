@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "social-hot"
-version = "0.6.0"
+version = "0.7.0"
 description = "Zero-dependency CLI and Agent Skill that fetches public hot lists and trending topics from 12 social platforms"
 readme = "README.md"
 requires-python = ">=3.9"

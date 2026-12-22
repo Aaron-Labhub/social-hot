@@ -792,7 +792,7 @@ class SnapshotGovernanceTests(unittest.TestCase):
 class _SnapshotFactoryMixin:
     """Write snapshots with explicit timestamps (for trend / brief tests)."""
 
-    def write_snapshot(self, slug, stamp, iso, items):
+    def write_snapshot(self, slug, stamp, iso, items, limit=None):
         folder = os.path.join(self.tmp, slug)
         os.makedirs(folder, exist_ok=True)
         record = {
@@ -800,6 +800,8 @@ class _SnapshotFactoryMixin:
             "backend": "mock", "retrieved_at": iso, "snapshot_at": iso, "region": None,
             "count": len(items), "items": items, "error": None, "error_code": None,
         }
+        if limit is not None:
+            record["limit"] = limit
         path = os.path.join(folder, f"{stamp}.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(record, fh, ensure_ascii=False)
@@ -919,7 +921,7 @@ class TrendTests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertEqual(data["summary"]["diffusion_topics"], 1)
         md = hot.render_trend_md(data)
         self.assertIn("跨平台扩散顺序", md)
-        self.assertIn("跨 120 分钟", md)
+        self.assertIn("跨 2 小时", md)
         self.assertIn("微博 #1", md)
 
     def test_trend_cli(self):
@@ -960,9 +962,9 @@ class BriefTests(_SnapshotFactoryMixin, unittest.TestCase):
 
     def _build(self):
         self.write_snapshot("bilibili", "20261218T100000000000", "2026-12-18T10:00:00+08:00", [
-            self._it(1, "话题A", 1000), self._it(2, "话题B", 800)])
+            self._it(1, "话题A", 1000), self._it(2, "话题B", 800), self._it(3, "话题E", 300)])
         self.write_snapshot("bilibili", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
-            self._it(1, "话题A", 1500), self._it(2, "话题C", 600)])
+            self._it(1, "话题A", 1500), self._it(2, "话题C", 600), self._it(3, "话题E", 300)])
         self.write_snapshot("bilibili", "20261219T100000000000", "2026-12-19T10:00:00+08:00", [
             self._it(1, "话题A", 2000), self._it(2, "话题C", 700), self._it(3, "话题D", 400)])
         self.write_snapshot("weibo", "20261219T093000000000", "2026-12-19T09:30:00+08:00", [
@@ -981,7 +983,7 @@ class BriefTests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertEqual(s["items_total"], 5)
         self.assertEqual(s["cross_platform_topics"], 1)
         self.assertEqual(s["new_items"], 1)
-        self.assertEqual(s["dropped_items"], 0)
+        self.assertEqual(s["dropped_items"], 1)
         self.assertEqual(s["persistent_items"], 2)
         self.assertEqual(s["rising_items"], 2)
         self.assertEqual(s["diffusion_topics"], 1)
@@ -1084,7 +1086,7 @@ class LiveProbeTests(unittest.TestCase):
             self.assertEqual(items[0]["title"], "测试话题")
             hot._TLS.live_probe = False
             hot.hot_xiaohongshu(1, "US", 4.0)
-            self.assertEqual(captured["timeout"], 25.0)
+            self.assertEqual(captured["timeout"], 20.0)
         finally:
             hot._TLS.live_probe = False
             hot.http_text = original
@@ -1293,6 +1295,254 @@ class PackagingTests(unittest.TestCase):
             rc = hot.main(["--proxy", "bogus=http://x:1", "platforms"])
         self.assertEqual(rc, 2)
         self.assertIn("Invalid --proxy", err.getvalue())
+
+
+class DepthAlignmentTests(_SnapshotFactoryMixin, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-depth-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _it(self, rank, title, heat=None):
+        return hot.item(rank, title, f"https://example.com/{rank}", heat=heat)
+
+    def _list(self, n, prefix="话题"):
+        return [self._it(i, f"{prefix}{i}", 1000 + i) for i in range(1, n + 1)]
+
+    def test_snapshot_depth_inference(self):
+        self.assertEqual(hot._snapshot_depth({"items": self._list(5)}), 5)
+        self.assertEqual(hot._snapshot_depth({"items": self._list(5), "limit": 10}), 5)
+        self.assertEqual(hot._snapshot_depth({"items": self._list(10), "limit": 10}), 10)
+        sparse = [self._it(3, "A"), self._it(5, "B")]
+        self.assertIsNone(hot._snapshot_depth({"items": sparse}))
+        self.assertIsNone(hot._snapshot_depth({"items": []}))
+
+    def test_diff_ignores_deeper_ranks(self):
+        self.write_snapshot("bilibili", "20261221T090000000000", "2026-12-21T09:00:00+08:00",
+                            self._list(5), limit=5)
+        self.write_snapshot("bilibili", "20261221T100000000000", "2026-12-21T10:00:00+08:00",
+                            self._list(5) + [self._it(i, f"新话题{i}", 500) for i in range(6, 11)],
+                            limit=10)
+        diff = hot.diff_platform(self.tmp, "bilibili")
+        self.assertEqual((diff["new"], diff["dropped"], diff["moved"]), ([], [], []))
+        self.assertTrue(diff["truncated"])
+        self.assertEqual(diff["depth"], {"previous": 5, "current": 10, "compared": 5})
+        md = hot.render_diff_md({"generated_at": "t", "dir": self.tmp, "platforms": [diff]})
+        self.assertIn("按共同深度 #1–5 对比（上份 5 条 / 本份 10 条）", md)
+
+    def test_diff_equal_depth_keeps_real_changes(self):
+        first = self._list(10)
+        second = self._list(10)
+        second[5] = self._it(6, "真正的新话题", 500)
+        self.write_snapshot("bilibili", "20261221T090000000000", "2026-12-21T09:00:00+08:00",
+                            first, limit=10)
+        self.write_snapshot("bilibili", "20261221T100000000000", "2026-12-21T10:00:00+08:00",
+                            second, limit=10)
+        diff = hot.diff_platform(self.tmp, "bilibili")
+        self.assertFalse(diff["truncated"])
+        self.assertEqual([x["title"] for x in diff["new"]], ["真正的新话题"])
+        self.assertEqual([x["title"] for x in diff["dropped"]], ["话题6"])
+
+    def test_trend_caps_to_shallowest_snapshot(self):
+        self.write_snapshot("bilibili", "20261221T090000000000", "2026-12-21T09:00:00+08:00",
+                            self._list(5), limit=5)
+        self.write_snapshot("bilibili", "20261221T100000000000", "2026-12-21T10:00:00+08:00",
+                            self._list(5) + [self._it(i, f"深位{i}", 100 * i) for i in range(6, 11)],
+                            limit=10)
+        row = hot.trend_platform(self.tmp, "bilibili", top=20)
+        self.assertEqual(row["depth"], 5)
+        self.assertTrue(row["truncated"])
+        self.assertEqual(row["persistent_total"], 5)
+        titles = [p["title"] for p in row["persistent"]]
+        self.assertNotIn("深位6", titles)
+        self.assertTrue(all(p["rank"] <= 5 for p in row["persistent"]))
+        md = hot.render_trend_md(hot.trend_snapshots(self.tmp, ["bilibili"], top=20))
+        self.assertNotIn("深位6", md)
+
+    def test_diffusion_ignores_deeper_ranks(self):
+        self.write_snapshot("weibo", "20261221T090000000000", "2026-12-21T09:00:00+08:00", [
+            self._it(1, "某品牌发布新机", 100000)], limit=5)
+        self.write_snapshot("zhihu", "20261221T080000000000", "2026-12-21T08:00:00+08:00",
+                            self._list(5, "知乎话题"), limit=5)
+        self.write_snapshot("zhihu", "20261221T090000000000", "2026-12-21T09:00:00+08:00",
+                            self._list(5, "知乎话题") + [
+                                self._it(8, "如何评价某品牌发布新机？", 5000)], limit=10)
+        self.assertEqual(hot.topic_diffusion(self.tmp, platforms=["weibo", "zhihu"]), [])
+
+
+class DataQualityTests(unittest.TestCase):
+    def test_heat_zero_is_dropped(self):
+        it = hot.item(1, "置顶话题", "https://example.com", heat=0, heat_label="热度 0")
+        self.assertIsNone(it["heat"])
+        self.assertIsNone(it["heat_label"])
+        ok = hot.item(2, "正常话题", "https://example.com", heat=123, heat_label="热度 123")
+        self.assertEqual(ok["heat"], 123)
+        self.assertEqual(ok["heat_label"], "热度 123")
+
+    def test_fmt_span(self):
+        self.assertEqual(hot._fmt_span(45), "45 分钟")
+        self.assertEqual(hot._fmt_span(120), "2 小时")
+        self.assertEqual(hot._fmt_span(90), "1.5 小时")
+        self.assertEqual(hot._fmt_span(1440), "1 天")
+        self.assertEqual(hot._fmt_span(1530), "1 天 1 小时")
+
+    def test_getdaytrends_new_markup(self):
+        html_text = (
+            '<table><tbody>'
+            '<tr><th scope="row" class="pos">1</th><td class="main">'
+            '<a class="string" href="/united-states/trend/Good%20Tuesday/">Good Tuesday</a>'
+            '<div class="desc"><span class="small text-muted">24.7K tweets</span></div></td>'
+            '<td class="graph"></td></tr>'
+            '<tr><th scope="row" class="pos">2</th><td class="main">'
+            '<a class="string" href="/united-states/trend/Mahomes/">Mahomes</a>'
+            '<div class="desc"><span class="small text-muted">64.7K tweets</span></div></td>'
+            '<td class="graph"></td></tr>'
+            '</tbody></table>'
+        )
+        items = hot._parse_getdaytrends(html_text, 5)
+        self.assertEqual([it["title"] for it in items], ["Good Tuesday", "Mahomes"])
+        self.assertEqual(items[0]["heat"], 24700)
+        self.assertEqual(items[0]["heat_label"], "24.7K tweets")
+        self.assertTrue(hot._getdaytrends_url("US").endswith("/united-states/"))
+        self.assertTrue(hot._getdaytrends_url("JP").endswith("/japan/"))
+
+    def test_getdaytrends_legacy_markup(self):
+        html_text = (
+            '<th scope="row" class="pos">1</th><td class="main">'
+            '<a href="/trend/Old/">Old Trend</a>'
+            '<span>12.5K tweets</span></td>'
+        )
+        items = hot._parse_getdaytrends(html_text, 5)
+        self.assertEqual(items[0]["title"], "Old Trend")
+        self.assertEqual(items[0]["heat"], 12500)
+
+    def test_youtube_without_key_reports_missing_token(self):
+        from unittest.mock import patch
+        home = 'var ytInitialData = {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{}}}]}}};'
+        with patch.dict(os.environ, {"YOUTUBE_API_KEY": ""}), \
+             patch.object(hot, "http_text", return_value=home):
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.hot_youtube(5, "US", 5)
+        self.assertEqual(ctx.exception.code, "missing_token")
+        self.assertIn("YOUTUBE_API_KEY", str(ctx.exception))
+
+    def test_reddit_public_403_hints_oauth(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"REDDIT_CLIENT_ID": "", "REDDIT_CLIENT_SECRET": ""}), \
+             patch.object(hot, "http_json", side_effect=hot.FetchError("HTTP 403 from www.reddit.com", code="http_403")):
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.hot_reddit(5, "US", 5)
+        self.assertEqual(ctx.exception.code, "http_403")
+        self.assertIn("REDDIT_CLIENT_ID", str(ctx.exception))
+
+
+class ProxyAutoTests(unittest.TestCase):
+    def tearDown(self):
+        hot.set_proxy(None)
+        hot._AUTO_PROXY_DETECTED = False
+        hot._AUTO_PROXY_CACHE = None
+
+    def test_parse_scutil_proxy(self):
+        text = (
+            "<dictionary> {\n"
+            "  HTTPEnable : 1\n  HTTPPort : 7897\n  HTTPProxy : 127.0.0.1\n"
+            "  HTTPSEnable : 1\n  HTTPSPort : 7897\n  HTTPSProxy : 127.0.0.1\n"
+            "  SOCKSEnable : 1\n}\n"
+        )
+        self.assertEqual(hot._parse_scutil_proxy(text), "http://127.0.0.1:7897")
+        self.assertIsNone(hot._parse_scutil_proxy("HTTPEnable : 0\nHTTPProxy : 1.2.3.4\nHTTPPort : 80"))
+        self.assertIsNone(hot._parse_scutil_proxy(""))
+
+    def test_auto_uses_detected_proxy_for_intl(self):
+        from unittest.mock import patch
+        with patch.object(hot, "detect_system_proxy", return_value="http://127.0.0.1:7897"):
+            hot.set_proxy("auto")
+        self.assertEqual(hot.proxy_for("youtube"), "http://127.0.0.1:7897")
+        self.assertEqual(hot.proxy_for("tiktok"), "http://127.0.0.1:7897")
+        self.assertIsNone(hot.proxy_for("bilibili"))
+        self.assertTrue(hot._PROXY_AUTO["enabled"])
+        self.assertEqual(hot._PROXY_AUTO["resolved"], "http://127.0.0.1:7897")
+
+    def test_auto_without_proxy_stays_direct(self):
+        from unittest.mock import patch
+        with patch.object(hot, "detect_system_proxy", return_value=None):
+            hot.set_proxy("auto")
+        self.assertIsNone(hot.proxy_for("youtube"))
+        self.assertTrue(hot._PROXY_AUTO["enabled"])
+        self.assertIsNone(hot._PROXY_AUTO["resolved"])
+
+    def test_rule_value_auto(self):
+        from unittest.mock import patch
+        with patch.object(hot, "detect_system_proxy", return_value="http://127.0.0.1:7890"):
+            hot.set_proxy("intl=auto")
+        self.assertEqual(hot.proxy_for("reddit"), "http://127.0.0.1:7890")
+        self.assertIsNone(hot.proxy_for("weibo"))
+
+    def test_proxy_accepted_after_subcommand(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["doctor", "--proxy", "http://127.0.0.1:7897"])
+        self.assertEqual(rc, 0)
+        self.assertIn("proxy: all=http://127.0.0.1:7897", buf.getvalue())
+
+    def test_schedule_embeds_proxy(self):
+        tmp = tempfile.mkdtemp(prefix="social-hot-sched-proxy-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        spec = hot.build_schedule_spec(
+            skill_dir=tmp + "/skill", snap_dir=tmp + "/snap", brief_dir=tmp + "/web",
+            python="/usr/bin/python3", proxy="auto")
+        self.assertEqual(spec["fetch_cmd"][-2:], ["--proxy", "auto"])
+        plists = hot.launchd_plists(spec)
+        self.assertIn("--proxy auto", plists["collect"]["ProgramArguments"][2])
+        self.assertIn("--proxy auto", hot.cron_block(spec))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["schedule", "install", "--snap-dir", tmp + "/snap",
+                           "--brief-dir", tmp + "/web", "--backend", "cron",
+                           "--proxy", "intl=http://127.0.0.1:7897", "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn("--proxy intl=http://127.0.0.1:7897", buf.getvalue())
+
+
+class DeadlineTests(unittest.TestCase):
+    def tearDown(self):
+        hot._TLS.deadline = None
+        hot._TLS.live_probe = False
+
+    def test_http_request_stops_when_deadline_passed(self):
+        import time as _time
+        from unittest.mock import patch
+        calls = []
+
+        def fake_once(*args, **kwargs):
+            calls.append(1)
+            return 200, b"ok", {}
+
+        hot._TLS.deadline = _time.monotonic() - 1
+        with patch.object(hot, "_request_once", side_effect=fake_once):
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.http_request("GET", "https://example.com", timeout=5)
+        self.assertEqual(ctx.exception.code, "timeout")
+        self.assertEqual(calls, [])
+
+    def test_fetch_hot_records_limit_and_clears_deadline(self):
+        original = dict(hot.ADAPTERS)
+        seen = {}
+
+        def adapter(limit, region, timeout):
+            seen["deadline"] = getattr(hot._TLS, "deadline", None)
+            return [hot.item(1, "topic", "https://example.com", heat=10)], "mock"
+
+        try:
+            hot.ADAPTERS.clear()
+            hot.ADAPTERS["bilibili"] = adapter
+            res = hot.fetch_hot("bilibili", limit=7, timeout=5)
+            self.assertEqual(res["limit"], 7)
+            self.assertEqual(res["status"], "ok")
+            self.assertIsNotNone(seen["deadline"])
+            self.assertIsNone(getattr(hot._TLS, "deadline", None))
+        finally:
+            hot.ADAPTERS.clear()
+            hot.ADAPTERS.update(original)
 
 
 if __name__ == "__main__":

@@ -49,7 +49,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -66,10 +66,10 @@ PLATFORMS: List[Tuple[str, str, str, str]] = [
     ("xiaohongshu", "小红书", "free", "rednote trends SSR"),
     ("kuaishou", "快手", "free", "visionHotRank"),
     ("wechat", "微信公众号", "free", "精选文章列表（非严格热榜）"),
-    ("x", "X", "free", "FxTwitter trends（美国区）"),
-    ("tiktok", "TikTok", "free-risky", "TikWM feed/list（易被 403）"),
-    ("youtube", "YouTube", "key-or-html", "官方 API 优先，公开 trending 页兜底"),
-    ("reddit", "Reddit", "key-or-json", "官方 OAuth 优先，公开 hot.json 兜底"),
+    ("x", "X", "free", "FxTwitter trends（美国区）；getdaytrends 按 region 指定国家"),
+    ("tiktok", "TikTok", "free-risky", "TikWM feed/list（易被 403，建议走代理）"),
+    ("youtube", "YouTube", "key-only", "官方 API（YOUTUBE_API_KEY）；公开 trending 页已下线"),
+    ("reddit", "Reddit", "key-or-json", "官方 OAuth 优先；公开 hot.json 常被 403/429"),
     ("threads", "Threads", "key-only", "仅官方 trending_topics，需 THREADS_ACCESS_TOKEN"),
 ]
 
@@ -103,22 +103,98 @@ INTL_PLATFORMS = {"x", "tiktok", "youtube", "reddit", "threads"}
 # More specific scopes win: platform > group > all > direct.
 _PROXY_RULES: Dict[str, Optional[str]] = {}
 _PROXY_SCOPES = {"all", "intl", "cn"} | set(PLATFORM_ORDER)
+_PROXY_AUTO: Dict[str, Any] = {"enabled": False, "resolved": None, "source": None}
+_AUTO_PROXY_CACHE: Optional[str] = None
+_AUTO_PROXY_DETECTED = False
+_LOCAL_PROXY_PORTS = (7897, 7890, 1087, 10809)
 _TLS = threading.local()
 _CACHE_MINUTES: int = 0
 _CACHE_DIR: str = os.path.join(os.path.expanduser("~"), ".cache", "social-hot")
 
 
+def _parse_scutil_proxy(text: str) -> Optional[str]:
+    """Extract an HTTP(S) proxy URL from macOS ``scutil --proxy`` output."""
+    kv: Dict[str, str] = {}
+    for line in str(text or "").splitlines():
+        m = re.match(r"^\s*([A-Za-z0-9]+)\s*:\s*(.*?)\s*$", line)
+        if m:
+            kv[m.group(1)] = m.group(2)
+    for scheme in ("HTTPS", "HTTP"):
+        if kv.get(f"{scheme}Enable") == "1":
+            host = kv.get(f"{scheme}Proxy")
+            port = kv.get(f"{scheme}Port")
+            if host and port:
+                return f"http://{host}:{port}"
+    return None
+
+
+def _probe_local_proxy(ports: Tuple[int, ...] = _LOCAL_PROXY_PORTS) -> Optional[str]:
+    """Return the first reachable local HTTP proxy port (common Clash/V2Ray defaults)."""
+    for port in ports:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.15):
+                return f"http://127.0.0.1:{port}"
+        except OSError:
+            continue
+    return None
+
+
+def detect_system_proxy(use_cache: bool = True) -> Optional[str]:
+    """Best-effort system proxy detection for ``--proxy auto``.
+
+    Order: macOS ``scutil --proxy`` -> HTTPS_PROXY/HTTP_PROXY env -> probe common
+    local ports. Returns ``None`` when nothing is found (callers stay direct).
+    """
+    global _AUTO_PROXY_CACHE, _AUTO_PROXY_DETECTED
+    if use_cache and _AUTO_PROXY_DETECTED:
+        return _AUTO_PROXY_CACHE
+    url: Optional[str] = None
+    source: Optional[str] = None
+    if sys.platform == "darwin" and shutil.which("scutil"):
+        try:
+            proc = subprocess.run(["scutil", "--proxy"], capture_output=True, text=True, timeout=2)
+            if proc.returncode == 0:
+                url = _parse_scutil_proxy(proc.stdout)
+                if url:
+                    source = "scutil"
+        except (OSError, subprocess.SubprocessError):
+            url = None
+    if not url:
+        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+            value = (os.environ.get(key) or "").strip()
+            if value.lower().startswith(("http://", "https://")):
+                url = value
+                source = key
+                break
+    if not url:
+        url = _probe_local_proxy()
+        if url:
+            source = "port-probe"
+    _AUTO_PROXY_CACHE = url
+    _AUTO_PROXY_DETECTED = True
+    _PROXY_AUTO.update({"resolved": url, "source": source})
+    return url
+
+
 def set_proxy(proxy: Optional[str]) -> None:
     """Configure proxy routing.
 
-    Accepts a single URL (applies to every platform) or comma-separated rules
-    ``scope=URL`` where scope is ``all`` / ``intl`` / ``cn`` / a platform slug.
-    The special value ``direct`` forces a direct connection for that scope.
+    Accepts a single URL (applies to every platform), the special value ``auto``
+    (detect the system proxy and use it for overseas platforms, direct for
+    domestic ones), or comma-separated rules ``scope=URL`` where scope is
+    ``all`` / ``intl`` / ``cn`` / a platform slug. Rule values may also be
+    ``auto`` (resolve at call time) or ``direct`` (force a direct connection).
     """
     global _PROXY_RULES
     rules: Dict[str, Optional[str]] = {}
     text = (proxy or "").strip()
-    if text:
+    auto_used = False
+    resolved_auto: Optional[str] = None
+    if text.lower() == "auto":
+        auto_used = True
+        resolved_auto = detect_system_proxy()
+        rules = {"intl": resolved_auto, "cn": None} if resolved_auto else {}
+    elif text:
         if "://" in text and "=" not in text.split("://", 1)[0]:
             if "," not in text or "=" not in text:
                 rules["all"] = text
@@ -128,7 +204,19 @@ def set_proxy(proxy: Optional[str]) -> None:
             rules["all"] = text
         else:
             rules = _parse_proxy_rules(text)
+        for scope, value in list(rules.items()):
+            if value and value.lower() == "auto":
+                auto_used = True
+                resolved = detect_system_proxy()
+                if resolved_auto is None:
+                    resolved_auto = resolved
+                rules[scope] = resolved if resolved else None
     _PROXY_RULES = rules
+    if auto_used:
+        _PROXY_AUTO["enabled"] = True
+        _PROXY_AUTO["resolved"] = resolved_auto
+    else:
+        _PROXY_AUTO.update({"enabled": False, "resolved": None, "source": None})
 
 
 def _parse_proxy_rules(text: str) -> Dict[str, Optional[str]]:
@@ -200,6 +288,33 @@ def _request_once(
     return status, raw, resp_headers
 
 
+def _request_with_hard_timeout(timeout: float, *args: Any) -> Tuple[int, bytes, Dict[str, str]]:
+    """Run ``_request_once`` in a daemon thread so the wall-clock budget is strict.
+
+    urllib's timeout only bounds each socket operation (DNS, connect, each recv),
+    so a slow/trickling server can exceed it several times over. The worker is a
+    daemon thread: on timeout we abandon it and the CLI can still exit promptly.
+    """
+    slug = getattr(_TLS, "slug", None)
+    box: Dict[str, Any] = {}
+
+    def target() -> None:
+        _TLS.slug = slug
+        try:
+            box["value"] = _request_once(*args)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller
+            box["error"] = exc
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TimeoutError(f"request exceeded {timeout:.1f}s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
 def _retry_delay(attempt: int, retry_after: Optional[str] = None) -> float:
     """Backoff in seconds: honour Retry-After (capped) or use linear backoff + jitter."""
     if retry_after:
@@ -225,6 +340,14 @@ def _error_code_for(exc: BaseException) -> str:
     return "network_error"
 
 
+def _remaining_budget() -> Optional[float]:
+    """Seconds left before the per-platform fetch deadline (None = unlimited)."""
+    deadline = getattr(_TLS, "deadline", None)
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
 def http_request(
     method: str,
     url: str,
@@ -242,8 +365,14 @@ def http_request(
     host = urllib.parse.urlsplit(url).netloc
     last_error: Optional[Exception] = None
     for attempt in range(retries + 1):
+        remaining = _remaining_budget()
+        if remaining is not None and remaining <= 0:
+            raise FetchError(f"Deadline exceeded for {host}", code="timeout")
+        attempt_timeout = timeout if remaining is None else max(0.1, min(timeout, remaining))
         try:
-            return _request_once(method, url, req_headers, body, timeout)
+            return _request_with_hard_timeout(
+                attempt_timeout, method, url, req_headers, body, attempt_timeout
+            )
         except urllib.error.HTTPError as exc:
             retryable = exc.code == 429 or exc.code >= 500
             if retryable and attempt < retries:
@@ -253,14 +382,23 @@ def http_request(
                     retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 except AttributeError:
                     retry_after = None
-                time.sleep(_retry_delay(attempt, retry_after))
-                continue
+                delay = _retry_delay(attempt, retry_after)
+                remaining = _remaining_budget()
+                if remaining is None or delay < remaining:
+                    time.sleep(delay)
+                    continue
             raise FetchError(f"HTTP {exc.code} from {host}", code=f"http_{exc.code}") from exc
         except (urllib.error.URLError, OSError, ssl.SSLError, TimeoutError) as exc:
             last_error = exc
             if attempt < retries:
-                time.sleep(_retry_delay(attempt))
-                continue
+                delay = _retry_delay(attempt)
+                remaining = _remaining_budget()
+                if remaining is None or delay < remaining:
+                    time.sleep(delay)
+                    continue
+            remaining = _remaining_budget()
+            if remaining is not None and remaining <= 0:
+                raise FetchError(f"Deadline exceeded for {host}", code="timeout") from exc
             raise FetchError(f"Network error for {host}: {exc}", code=_error_code_for(exc)) from exc
     raise FetchError(f"Network error for {host}: {last_error}", code="network_error")
 
@@ -413,8 +551,13 @@ def item(
     platform_rank: Any = None,
 ) -> Dict[str, Any]:
     heat_value = to_int(heat)
-    if heat_label is not None and "None" in heat_label:
-        # adapters sometimes format a missing value into the label (e.g. "热度 None")
+    if heat_value is not None and heat_value <= 0:
+        # 0 is a placeholder on pinned/promoted entries, not a real heat value
+        heat_value = None
+    if heat_label is not None and (
+        "None" in heat_label or (heat_value is None and re.search(r"(^|\s)0$", heat_label.strip()))
+    ):
+        # adapters sometimes format a missing value into the label (e.g. "热度 None", "热度 0")
         heat_label = None
     return {
         "rank": rank,
@@ -546,10 +689,11 @@ def hot_zhihu(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]
 
 
 def hot_xiaohongshu(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
-    # rednote SSR pages are large (~430 KB) and can be slow; keep a floor of 25s.
-    # doctor --live probes are the exception: they honour the probe timeout strictly.
+    # rednote SSR pages are large (~430 KB) and can be slow; keep a floor of 20s.
+    # doctor --live probes are the exception, and every request is capped by the
+    # per-platform deadline in fetch_hot(), so a slow page cannot stall the batch.
     if not getattr(_TLS, "live_probe", False):
-        timeout = max(timeout, 25.0)
+        timeout = max(timeout, 20.0)
     html_text = http_text(
         "https://www.rednote.com/en/trends",
         {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
@@ -705,20 +849,44 @@ def hot_x(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
             break
     if out:
         return out, "trends24_html"
-    # third fallback: getdaytrends.com HTML
-    gd_html = http_text("https://getdaytrends.com/", {"Accept": "text/html"}, timeout)
+    # third fallback: getdaytrends.com HTML (country-specific page)
+    gd_html = http_text(_getdaytrends_url(region), {"Accept": "text/html"}, timeout)
     out = _parse_getdaytrends(gd_html, limit)
     if not out:
         raise FetchError("X trends unavailable from FxTwitter, trends24.in and getdaytrends.com", code="sources_exhausted")
     return out, "getdaytrends_html"
 
 
+_GETDAYTRENDS_REGIONS = {
+    "US": "united-states", "GB": "united-kingdom", "UK": "united-kingdom",
+    "JP": "japan", "KR": "south-korea", "IN": "india", "DE": "germany",
+    "FR": "france", "CA": "canada", "AU": "australia", "BR": "brazil",
+}
+
+
+def _getdaytrends_url(region: Optional[str]) -> str:
+    country = _GETDAYTRENDS_REGIONS.get((region or "US").upper(), "united-states")
+    return f"https://getdaytrends.com/{country}/"
+
+
 def _parse_getdaytrends(html_text: str, limit: int) -> List[dict]:
-    rows = re.findall(
-        r'<th scope="row" class="pos">\s*\d+\s*</th>\s*<td class="main">'
-        r'<a href="/trend/[^"]+">(.*?)</a>(.*?)</td>',
-        html_text, re.IGNORECASE | re.DOTALL,
-    )
+    """Parse getdaytrends.com ranking rows (supports the 2026 markup and older tables)."""
+    rows: List[Tuple[str, str]] = []
+    chunks = re.split(r'<th scope="row" class="pos">', html_text)[1:]
+    for chunk in chunks:
+        chunk = chunk.split("</tr>", 1)[0]
+        m = re.search(
+            r'<td class="main">\s*<a[^>]*href="[^"]*?/trend/[^"]*"[^>]*>(.*?)</a>(.*?)(?:</td>|$)',
+            chunk, re.IGNORECASE | re.DOTALL,
+        )
+        if m:
+            rows.append((m.group(1), m.group(2)))
+    if not rows:
+        rows = re.findall(
+            r'<th scope="row" class="pos">\s*\d+\s*</th>\s*<td class="main">'
+            r'<a href="/trend/[^"]+">(.*?)</a>(.*?)</td>',
+            html_text, re.IGNORECASE | re.DOTALL,
+        )
     out = []
     for raw_name, desc in rows:
         name = clean(raw_name, 200)
@@ -842,7 +1010,13 @@ def hot_youtube(limit: int, region: str, timeout: float) -> Tuple[List[dict], st
     )
     out = _parse_youtube_html(html_text, limit)
     if not out:
-        raise FetchError("YouTube trending HTML parse returned no entries", code="parse_error")
+        # YouTube retired the public /feed/trending page (it now redirects to Home),
+        # so without an API key there is no reliable free route left.
+        raise FetchError(
+            "YouTube retired its public trending page; set YOUTUBE_API_KEY to use the "
+            "official mostPopular API (free key in Google Cloud Console)",
+            code="missing_token",
+        )
     return out, "youtube_feed_trending_html"
 
 
@@ -894,11 +1068,20 @@ def hot_reddit(limit: int, region: str, timeout: float) -> Tuple[List[dict], str
         if not out:
             raise FetchError("Reddit OAuth hot returned no entries", code="empty_result")
         return out, "reddit_oauth_r_all_hot"
-    # free fallback: public JSON
-    payload = http_json(
-        f"https://www.reddit.com/r/all/hot.json?limit={limit}&raw_json=1",
-        {"User-Agent": UA, "Accept": "application/json"}, timeout,
-    )
+    # free fallback: public JSON (Reddit blocks most cloud/proxy IPs with 403/429)
+    try:
+        payload = http_json(
+            f"https://www.reddit.com/r/all/hot.json?limit={limit}&raw_json=1",
+            {"User-Agent": UA, "Accept": "application/json"}, timeout,
+        )
+    except FetchError as exc:
+        if exc.code in ("http_403", "http_429"):
+            raise FetchError(
+                f"{exc} (public JSON blocked; configure REDDIT_CLIENT_ID and "
+                f"REDDIT_CLIENT_SECRET from a free Reddit script app for OAuth)",
+                code=exc.code,
+            ) from exc
+        raise
     children = ((payload.get("data") or {}).get("children")) or []
     out = _reddit_items(children, limit)
     if not out:
@@ -1198,7 +1381,24 @@ def _fmt_span(minutes: Optional[int]) -> str:
         return "-"
     if minutes < 60:
         return f"{minutes} 分钟"
-    return f"{minutes / 60.0:.1f} 小时"
+    if minutes < 1440:
+        hours = minutes / 60.0
+        if abs(hours - round(hours)) < 0.05:
+            return f"{int(round(hours))} 小时"
+        return f"{hours:.1f} 小时"
+    days, rem = divmod(int(minutes), 1440)
+    hours = rem // 60
+    return f"{days} 天 {hours} 小时" if hours else f"{days} 天"
+
+
+def _depth_note(row: Dict[str, Any]) -> str:
+    """Human-readable note when a comparison was cut to a shared rank depth."""
+    depth = row.get("depth") or {}
+    compared = depth.get("compared")
+    if not row.get("truncated") or not compared:
+        return ""
+    return (f"按共同深度 #1–{compared} 对比"
+            f"（上份 {depth.get('previous')} 条 / 本份 {depth.get('current')} 条）")
 
 
 def _growth_pct(delta: int, base: int) -> float:
@@ -1254,6 +1454,33 @@ def _load_json(path: str) -> Dict[str, Any]:
     return data
 
 
+def _snapshot_depth(snap: Dict[str, Any]) -> Optional[int]:
+    """How many ranks a snapshot could observe (1..depth), or None if unknown.
+
+    New snapshots record ``limit``; legacy snapshots are inferred from contiguous
+    ranks 1..N. Sparse/unknown rank sets return None so comparisons never
+    silently drop entries.
+    """
+    items = [it for it in (snap.get("items") or []) if isinstance(it, dict)]
+    ranks = sorted({it.get("rank") for it in items
+                    if isinstance(it.get("rank"), int) and it.get("rank") > 0})
+    if not ranks:
+        return None
+    contiguous = ranks == list(range(1, len(ranks) + 1))
+    limit = snap.get("limit")
+    if isinstance(limit, int) and limit > 0:
+        max_rank = len(ranks) if contiguous else max(ranks)
+        return max(1, min(limit, max_rank))
+    return len(ranks) if contiguous else None
+
+
+def _rank_within(it: Dict[str, Any], depth: Optional[int]) -> bool:
+    if not depth:
+        return True
+    rank = it.get("rank")
+    return not isinstance(rank, int) or 1 <= rank <= depth
+
+
 def diff_platform(directory: str, slug: str, compare_to: str = "prev",
                   as_of: Optional[str] = None) -> Dict[str, Any]:
     """Compare snapshots for one platform.
@@ -1269,6 +1496,8 @@ def diff_platform(directory: str, slug: str, compare_to: str = "prev",
         "status": "no_snapshot",
         "previous_at": None,
         "current_at": None,
+        "depth": None,
+        "truncated": False,
         "new": [],
         "dropped": [],
         "moved": [],
@@ -1301,8 +1530,19 @@ def diff_platform(directory: str, slug: str, compare_to: str = "prev",
         return base
     base["previous_at"] = previous.get("snapshot_at") or previous.get("retrieved_at")
 
-    prev_items = previous.get("items") or []
-    curr_items = current.get("items") or []
+    prev_depth = _snapshot_depth(previous)
+    curr_depth = _snapshot_depth(current)
+    compare_depth = min(prev_depth, curr_depth) if prev_depth and curr_depth else None
+    base["depth"] = {"previous": prev_depth, "current": curr_depth, "compared": compare_depth}
+    base["truncated"] = bool(
+        compare_depth and (prev_depth != compare_depth or curr_depth != compare_depth)
+    )
+    # Compare only the ranks both snapshots could observe: a 5-item snapshot vs a
+    # 10-item snapshot must not report ranks 6-10 as "new".
+    prev_items = [it for it in (previous.get("items") or [])
+                  if isinstance(it, dict) and _rank_within(it, compare_depth)]
+    curr_items = [it for it in (current.get("items") or [])
+                  if isinstance(it, dict) and _rank_within(it, compare_depth)]
     prev_map = {_item_key(it): it for it in prev_items}
     curr_map = {_item_key(it): it for it in curr_items}
 
@@ -1373,6 +1613,8 @@ def render_diff_md(data: Dict[str, Any]) -> str:
             f"{head} — 新上榜 {len(r['new'])} | 掉榜 {len(r['dropped'])} | 排名变化 {len(r['moved'])}"
         )
         lines.append(f"- 对比：{r['previous_at']} → {r['current_at']}")
+        if r.get("truncated"):
+            lines.append(f"- 口径：{_depth_note(r)}")
         if r["new"]:
             lines.append("- **新上榜**")
             for it in r["new"]:
@@ -1437,6 +1679,8 @@ def trend_platform(directory: str, slug: str, window: int = 20, as_of: Optional[
         "snapshot_count": 0,
         "first_at": None,
         "last_at": None,
+        "depth": None,
+        "truncated": False,
         "persistent_total": 0,
         "rising_total": 0,
         "persistent": [],
@@ -1456,12 +1700,20 @@ def trend_platform(directory: str, slug: str, window: int = 20, as_of: Optional[
         return base
     base["status"] = "ok"
 
+    # Trend metrics compare only ranks every snapshot in the window could observe
+    # (the shallowest snapshot), so a deeper snapshot later on cannot fake streaks
+    # or heat growth for entries that were previously outside the list.
+    depths = [_snapshot_depth(snap) for _name, snap in snaps]
+    depth = min(depths) if depths and all(depths) else None
+    base["depth"] = depth
+    base["truncated"] = bool(depth and any(d and d > depth for d in depths))
+
     timeline: List[Dict[str, Any]] = []
     for name, snap in snaps:
         iso = _snapshot_iso(name, snap)
         keymap: Dict[str, Dict[str, Any]] = {}
         for it in snap.get("items") or []:
-            if not isinstance(it, dict):
+            if not isinstance(it, dict) or not _rank_within(it, depth):
                 continue
             key = _item_key(it)
             if key in keymap:
@@ -1581,11 +1833,13 @@ def topic_diffusion(directory: str, platforms: Optional[List[str]] = None, windo
     for slug in slugs:
         snaps, _unreadable = _load_platform_snapshots(directory, slug, window, as_of_key)
         name = PLATFORM_NAMES.get(slug, slug)
+        depths = [_snapshot_depth(snap) for _filename, snap in snaps]
+        depth = min(depths) if depths and all(depths) else None
         for filename, snap in snaps:
             iso = _snapshot_iso(filename, snap)
             dt = _parse_iso(iso)
             for it in snap.get("items") or []:
-                if not isinstance(it, dict):
+                if not isinstance(it, dict) or not _rank_within(it, depth):
                     continue
                 title = it.get("title") or ""
                 tokens = topic_tokens(title)
@@ -1689,7 +1943,7 @@ def render_trend_md(data: Dict[str, Any]) -> str:
         chain = " → ".join(
             f"{o['name']} #{o['rank']}（{_short_time(o['first_seen'])}）" for o in c["order"]
         )
-        lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台，跨 {c['span_minutes']} 分钟：{chain}")
+        lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台，跨 {_fmt_span(c['span_minutes'])}：{chain}")
         for o in c["order"]:
             line = f"   - {o['name']} #{o['rank']}（{_short_time(o['first_seen'])}）：{o['title']}"
             if o.get("url"):
@@ -1859,6 +2113,8 @@ def render_brief_md(data: Dict[str, Any]) -> str:
             f"- **{r['name']}** `{r['platform']}`：新上榜 {len(r['new'])} | 掉榜 {len(r['dropped'])}"
             f" | 排名变化 {len(r['moved'])}"
         )
+        if r.get("truncated"):
+            lines.append(f"  - 口径：{_depth_note(r)}")
         for it in r["new"]:
             line = f"  - 新上榜 #{it['rank']} {it['title']}"
             if it.get("url"):
@@ -1881,7 +2137,7 @@ def render_brief_md(data: Dict[str, Any]) -> str:
     if diffusion:
         for idx, c in enumerate(diffusion, 1):
             chain = " → ".join(f"{o['name']}（{_short_time(o['first_seen'])}）" for o in c["order"])
-            lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台，跨 {c['span_minutes']} 分钟：{chain}")
+            lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台，跨 {_fmt_span(c['span_minutes'])}：{chain}")
     else:
         lines.append("- 窗口内无跨平台扩散话题。")
 
@@ -1943,6 +2199,7 @@ def render_brief_md(data: Dict[str, Any]) -> str:
     if data["missing"]:
         lines.append("- 当日无快照平台：" + "、".join(f"{m['name']}（{m['platform']}）" for m in data["missing"]))
     lines.append("- 热度口径各平台不同（热度 / 播放 / 搜索人数 / 无热度值），不可跨平台比较数值。")
+    lines.append("- 新上榜 / 掉榜按两次快照的共同深度截断后比较，避免榜单条数变化被误判为名次变化。")
     lines.append("- 跨平台聚类、扩散顺序与趋势均为启发式结果，引用前请核对原始标题与链接。")
     return "\n".join(lines).strip() + "\n"
 
@@ -2090,9 +2347,11 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
                 f'<li><span class="tag move">{arrow}{abs(int(it["delta"]))}</span>'
                 f'#{_esc(it["prev_rank"])} → #{_esc(it["rank"])} {_html_link(it["title"], it.get("url"))}</li>'
             )
+        depth_badge = (f'<span class="badge plain">{_esc(_depth_note(r))}</span>'
+                       if r.get("truncated") else "")
         change_parts.append(
             f'<div class="card change-group"><div class="change-title">{_esc(r["name"])} '
-            f'<span class="badge plain">{_esc(r["platform"])}</span></div>'
+            f'<span class="badge plain">{_esc(r["platform"])}</span>{depth_badge}</div>'
             f'<ul class="change-list">{"".join(rows)}</ul></div>'
         )
     changes_html = "".join(change_parts) or '<p class="empty">各平台与上一份快照相比无变化，或仅有 1 份快照（暂无对比基线）。</p>'
@@ -2112,7 +2371,7 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
                 )
             diff_parts.append(
                 f'<div class="card"><div class="topic">{_esc(c["topic"])}</div>'
-                f'<div class="meta">{_esc(c["platform_count"])} 平台 · 跨 {_esc(c["span_minutes"])} 分钟</div>'
+                f'<div class="meta">{_esc(c["platform_count"])} 平台 · 跨 {_esc(_fmt_span(c["span_minutes"]))}</div>'
                 f'<div class="steps">{"".join(steps)}</div></div>'
             )
         diffusion_html = "".join(diff_parts)
@@ -2202,6 +2461,7 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0) -> str:
         )
         notes.append(f'<p class="note">当日无快照平台：</p><div class="badges">{missing_badges}</div>')
     notes.append('<p class="note">热度口径各平台不同（热度 / 播放 / 搜索人数 / 无热度值），不可跨平台比较数值。</p>')
+    notes.append('<p class="note">新上榜 / 掉榜按两次快照的共同深度截断后比较，避免榜单条数变化被误判为名次变化。</p>')
     notes.append('<p class="note">跨平台聚类、扩散顺序与趋势均为启发式结果，引用前请核对原始标题与链接。</p>')
 
     refresh_note = f" · 页面每 {int(refresh)} 秒自动刷新" if refresh and refresh > 0 else ""
@@ -2290,11 +2550,16 @@ def fetch_hot(platform: str, *, limit: int = 10, region: str = "US", timeout: fl
         "backend": None,
         "retrieved_at": now_iso(),
         "region": region.upper() if slug in {"tiktok", "youtube", "threads"} else None,
+        "limit": limit,
         "count": 0,
         "items": [],
         "error": None,
         "error_code": None,
     }
+    # Hard per-platform budget: adapters cannot run past this, even when they
+    # raise their own request timeout (e.g. xiaohongshu's 20s floor).
+    live_probe = bool(getattr(_TLS, "live_probe", False))
+    _TLS.deadline = time.monotonic() + max(0.5, float(timeout)) + (0.0 if live_probe else 5.0)
     try:
         items, backend = ADAPTERS[slug](limit, region, timeout)
     except Exception as exc:  # noqa: BLE001 - report every failure as data
@@ -2302,6 +2567,8 @@ def fetch_hot(platform: str, *, limit: int = 10, region: str = "US", timeout: fl
         result["error"] = str(exc)
         result["error_code"] = getattr(exc, "code", None) or "unexpected_error"
         return result
+    finally:
+        _TLS.deadline = None
     result["items"] = items[:limit]
     result["count"] = len(result["items"])
     result["backend"] = backend
@@ -2455,17 +2722,19 @@ def doctor_payload() -> Dict[str, Any]:
             ready = env["THREADS_ACCESS_TOKEN"]
             hint = "set THREADS_ACCESS_TOKEN" if not ready else "ready"
         elif slug == "youtube":
-            ready = True
-            hint = "official API" if env["YOUTUBE_API_KEY"] else "free HTML fallback"
+            ready = env["YOUTUBE_API_KEY"]
+            hint = "official API" if ready else "set YOUTUBE_API_KEY (public trending page retired)"
         elif slug == "reddit":
             ready = True
-            hint = "official OAuth" if (env["REDDIT_CLIENT_ID"] and env["REDDIT_CLIENT_SECRET"]) else "free JSON fallback"
+            hint = ("official OAuth" if (env["REDDIT_CLIENT_ID"] and env["REDDIT_CLIENT_SECRET"])
+                    else "public JSON fallback (often 403/429)")
         else:
             ready = True
             hint = "free"
         rows.append({"platform": slug, "name": name, "kind": kind, "ready": bool(ready),
                      "mode": hint, "note": note})
-    return {"version": __version__, "env": env, "proxy_rules": dict(_PROXY_RULES), "platforms": rows}
+    return {"version": __version__, "env": env, "proxy_rules": dict(_PROXY_RULES),
+            "proxy_auto": dict(_PROXY_AUTO), "platforms": rows}
 
 
 def doctor_live(timeout: float = 10.0, platforms: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -2519,6 +2788,7 @@ def doctor_live(timeout: float = 10.0, platforms: Optional[List[str]] = None) ->
         "generated_at": now_iso(),
         "timeout": timeout,
         "proxy_rules": dict(_PROXY_RULES),
+        "proxy_auto": dict(_PROXY_AUTO),
         "summary": {"total": len(ordered), "ok": ok, "failed": len(ordered) - ok},
         "platforms": ordered,
     }
@@ -2534,6 +2804,12 @@ def render_doctor_live_md(data: Dict[str, Any]) -> str:
     if data.get("proxy_rules"):
         rules = ", ".join(f"{k}={v or 'direct'}" for k, v in data["proxy_rules"].items())
         lines.append(f"- 代理规则：`{rules}`")
+    auto = data.get("proxy_auto") or {}
+    if auto.get("enabled"):
+        detail = auto.get("resolved") or "not detected (direct)"
+        if auto.get("source"):
+            detail += f" via {auto['source']}"
+        lines.append(f"- 自动代理：{detail}")
     lines += [
         "",
         "| 平台 | 就绪 | 模式 | 实测 | 耗时 | 条数 | 来源 / 错误 |",
@@ -2593,7 +2869,8 @@ def _cmd_str(cmd: List[str]) -> str:
 def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_path: str = "",
                         times: str = "09:00,14:00,21:00", brief_time: str = "21:05",
                         limit: int = 10, keep: int = 90, top: int = 5, refresh: int = 300,
-                        python: Optional[str] = None, script: Optional[str] = None) -> Dict[str, Any]:
+                        python: Optional[str] = None, script: Optional[str] = None,
+                        proxy: str = "") -> Dict[str, Any]:
     """Describe the recurring jobs: fetch + regenerate HTML page, plus a daily brief refresh."""
     skill = os.path.abspath(os.path.expanduser(skill_dir))
     snap = os.path.abspath(os.path.expanduser(snap_dir))
@@ -2605,6 +2882,8 @@ def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_pa
     brief_at = _parse_hhmm(brief_time) if str(brief_time or "").strip() else None
     fetch_cmd = [py, "-IB", entry, "fetch", "all", "--limit", str(limit),
                  "--save-dir", snap, "--keep", str(keep), "--format", "markdown"]
+    if proxy:
+        fetch_cmd += ["--proxy", proxy]
     brief_cmd = [py, "-IB", entry, "brief", "--dir", snap, "--top", str(top),
                  "--format", "html", "--output-dir", brief_out]
     if refresh and refresh > 0:
@@ -2612,7 +2891,7 @@ def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_pa
     return {
         "skill_dir": skill, "snap_dir": snap, "brief_dir": brief_out, "log": log,
         "python": py, "fetch_times": fetch_times, "brief_time": brief_at,
-        "limit": limit, "keep": keep, "top": top, "refresh": refresh,
+        "limit": limit, "keep": keep, "top": top, "refresh": refresh, "proxy": proxy,
         "fetch_cmd": fetch_cmd, "brief_cmd": brief_cmd,
         "page": os.path.join(brief_out, "index.html"),
     }
@@ -2824,7 +3103,7 @@ def resolve_backend(name: str) -> str:
 def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, log_path: str = "",
                  times: str = "09:00,14:00,21:00", brief_time: str = "21:05", limit: int = 10,
                  keep: int = 90, top: int = 5, refresh: int = 300, backend: str = "auto",
-                 python: str = "", dry_run: bool = False) -> Tuple[int, str]:
+                 python: str = "", dry_run: bool = False, proxy: str = "") -> Tuple[int, str]:
     chosen = resolve_backend(backend)
     try:
         if action == "status":
@@ -2860,7 +3139,7 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
         spec = build_schedule_spec(skill_dir=skill_dir, snap_dir=snap_dir, brief_dir=brief_dir,
                                    log_path=log_path, times=times, brief_time=brief_time,
                                    limit=limit, keep=keep, top=top, refresh=refresh,
-                                   python=python or None, script=script_arg)
+                                   python=python or None, script=script_arg, proxy=proxy)
         if chosen == "launchd":
             res = install_launchd(spec, dry_run=dry_run)
             lines = ["backend: launchd" + (" (dry-run)" if dry_run else "")]
@@ -2891,9 +3170,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         description="Fetch public hot lists / trending topics across 12 social platforms.",
     )
     proxy_help = (
-        "Proxy URL (applies to all), or comma-separated rules scope=URL with scope in "
-        "all, intl, cn or a platform slug; value 'direct' forces a direct connection. "
-        "Example: intl=http://127.0.0.1:7890,cn=direct"
+        "Proxy URL (applies to all), 'auto' (detect the system proxy for overseas "
+        "platforms, domestic direct), or comma-separated rules scope=URL with scope in "
+        "all, intl, cn or a platform slug; value 'direct' forces a direct connection, "
+        "'auto' resolves at runtime. Example: intl=http://127.0.0.1:7890,cn=direct. "
+        "May be given before or after the subcommand."
     )
     parser.add_argument("--version", action="version", version=f"social-hot {__version__}")
     parser.add_argument("--proxy", default=os.environ.get("SOCIAL_HOT_PROXY") or None, help=proxy_help)
@@ -2903,12 +3184,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_platforms = sub.add_parser("platforms", help="List supported platforms")
     p_platforms.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_platforms.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_doctor = sub.add_parser("doctor", help="Show credential / route readiness (use --live to probe)")
     p_doctor.add_argument("--live", action="store_true", help="Probe every platform with a real 1-item fetch")
     p_doctor.add_argument("--platform", default="all", help="With --live: platform slug or 'all'")
     p_doctor.add_argument("--timeout", type=float, default=10.0, help="With --live: per-request timeout seconds")
     p_doctor.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_doctor.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_fetch = sub.add_parser("fetch", help="Fetch hot list for one platform or all")
     p_fetch.add_argument("platform", help="Platform slug, or 'all'")
@@ -2936,11 +3219,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_diff.add_argument("--as-of", default="",
                         help="Only use snapshots on or before this date (YYYY-MM-DD)")
     p_diff.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_diff.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_prune = sub.add_parser("prune", help="Delete old snapshots, keeping the newest N per platform")
     p_prune.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
     p_prune.add_argument("--keep", type=int, required=True, help="Number of newest snapshots to keep per platform")
     p_prune.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_prune.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_trend = sub.add_parser("trend", help="Trend analysis from snapshots: persistence, heat growth, diffusion order")
     p_trend.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
@@ -2951,8 +3236,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_trend.add_argument("--min-streak", type=int, default=2,
                          help="Minimum consecutive snapshots to count as persistent (default 2)")
     p_trend.add_argument("--as-of", default="",
-                         help="Only use snapshots on or before this date (YYYY-MM-DD)")
+                        help="Only use snapshots on or before this date (YYYY-MM-DD)")
     p_trend.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_trend.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_brief = sub.add_parser("brief", help="Render a daily hot-topic brief from snapshots")
     p_brief.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
@@ -2967,6 +3253,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_brief.add_argument("--refresh", type=int, default=0,
                          help="With --format html: auto-refresh the page every N seconds (0 = off)")
     p_brief.add_argument("--format", choices=["markdown", "json", "html"], default="markdown")
+    p_brief.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_sched = sub.add_parser("schedule", help="Install/remove the built-in OS schedule "
                                               "(launchd on macOS, crontab on Linux)")
@@ -2990,6 +3277,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                          help="Python interpreter used by scheduled jobs (default: current interpreter)")
     p_sched.add_argument("--dry-run", action="store_true",
                          help="Print the generated schedule without installing it")
+    p_sched.add_argument("--proxy", default=argparse.SUPPRESS,
+                         help=proxy_help + " For 'install', the value is embedded into the scheduled fetch command.")
 
     args = parser.parse_args(argv)
     try:
@@ -3037,6 +3326,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             if data.get("proxy_rules"):
                 rules = ", ".join(f"{k}={v or 'direct'}" for k, v in data["proxy_rules"].items())
                 print(f"proxy: {rules}")
+            auto = data.get("proxy_auto") or {}
+            if auto.get("enabled"):
+                detail = auto.get("resolved") or "not detected (direct)"
+                if auto.get("source"):
+                    detail += f" via {auto['source']}"
+                print(f"proxy auto: {detail}")
             for row in data["platforms"]:
                 print(f"- {row['name']:<10} {row['platform']:<12} ready={str(row['ready']):<5} mode={row['mode']}")
         return 0
@@ -3142,7 +3437,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             snap_dir=args.snap_dir, brief_dir=args.brief_dir, log_path=args.log,
             times=args.times, brief_time=args.brief_time, limit=args.limit, keep=args.keep,
             top=args.top, refresh=args.refresh, backend=args.backend, python=args.python,
-            dry_run=args.dry_run,
+            dry_run=args.dry_run, proxy=args.proxy or "",
         )
         (sys.stdout if rc == 0 else sys.stderr).write(text)
         return rc
