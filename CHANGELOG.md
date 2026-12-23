@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.0 (2026-12-23)
+
+- Added 8 more international mainstream platforms (total 20): **Google Trends** (daily search trends by `--region`), **Hacker News** (front-page stories ranked by points), **GitHub Trending** (daily repositories), **Bluesky** (trending topics), **Mastodon** (trending tags on mastodon.social), **Wikipedia** (most-viewed articles yesterday on English Wikipedia, non-article pages filtered), **App Store** (top free apps by `--region`) and **Steam** (top sellers by `--region`)
+- Platform mix is now 16 key-free + 4 key/advanced; all overseas platforms (including the 8 new ones) are routed through the `intl` proxy scope with `--proxy auto`
+- `--region` now also applies to `google_trends` / `appstore` / `steam` (with `UK` mapped to `GB`); `fetch` results record the region for all region-aware platforms
+- Docs/CLI updated for 20 platforms; offline tests grow to 141 (8 new adapter fixture tests) and pass on Python 3.9 and 3.13
+
 ## 0.11.0 (2026-12-23)
 
 - **中英双语输出与网页语言切换**：CLI、Markdown、JSON 和 HTML 全面支持 `--lang zh|en` / `-L`（默认读取 `SOCIAL_HOT_LANG`）；HTML 页面内嵌中英双语 DOM，右上角一键切换；`schedule install --lang en` 把语言参数写入定时任务

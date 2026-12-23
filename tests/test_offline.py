@@ -316,6 +316,128 @@ class AdapterFixtureTests(unittest.TestCase):
         self.assertEqual(backend, "threads_official_trending")
         self.assertEqual(items[0]["title"], "topic")
 
+    def test_google_trends_rss(self):
+        from unittest.mock import patch
+        rss = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<rss xmlns:ht="https://trends.google.com/trending/rss" version="2.0"><channel>'
+            '<item><title>dire wolf</title><ht:approx_traffic>500+</ht:approx_traffic>'
+            '<pubDate>Wed, 23 Dec 2026 06:00:00 -0800</pubDate>'
+            '<ht:news_item><ht:news_item_title>Headline</ht:news_item_title>'
+            '<ht:news_item_source>Slate</ht:news_item_source></ht:news_item></item>'
+            '</channel></rss>'
+        )
+        with patch.object(hot, "http_text", return_value=rss):
+            items, backend = hot.hot_google_trends(5, "GB", 5)
+        self.assertEqual(backend, "google_trends_rss")
+        self.assertEqual(items[0]["title"], "dire wolf")
+        self.assertEqual(items[0]["heat"], 500)
+        self.assertIn("geo=GB", items[0]["url"])
+        self.assertIn("Headline", items[0]["text"])
+        self.assertTrue(items[0]["published_at"].startswith("2026-12-23T"))
+
+    def test_hackernews_sorts_by_points(self):
+        from unittest.mock import patch
+        payload = {"hits": [
+            {"title": "Low", "url": "https://a.example", "points": 10, "objectID": "1"},
+            {"title": "Ask HN", "url": None, "points": 99, "objectID": "2", "num_comments": 5},
+        ]}
+        with patch.object(hot, "http_json", return_value=payload):
+            items, backend = hot.hot_hackernews(5, "US", 5)
+        self.assertEqual(backend, "hackernews_algolia_front_page")
+        self.assertEqual(items[0]["title"], "Ask HN")
+        self.assertEqual(items[0]["heat"], 99)
+        self.assertEqual(items[0]["url"], "https://news.ycombinator.com/item?id=2")
+
+    def test_github_trending_html(self):
+        from unittest.mock import patch
+        html_text = (
+            '<article class="Box-row">'
+            '<h2 class="h3 lh-condensed"><a href="/owner/repo">owner / repo</a></h2>'
+            '<p class="col-9 color-fg-muted my-1 pr-4"> A cool repo. </p>'
+            '<span itemprop="programmingLanguage">Python</span>'
+            '<a href="/owner/repo/stargazers"><svg></svg> 1,234 </a>'
+            '<a href="/owner/repo/forks"><svg></svg> 56 </a>'
+            '<span class="d-inline-block float-sm-right"><svg></svg> 2,976 stars today </span>'
+            '</article>'
+        )
+        with patch.object(hot, "http_text", return_value=html_text):
+            items, backend = hot.hot_github(5, "US", 5)
+        self.assertEqual(backend, "github_trending_html")
+        self.assertEqual(items[0]["title"], "owner/repo")
+        self.assertEqual(items[0]["url"], "https://github.com/owner/repo")
+        self.assertEqual(items[0]["heat"], 2976)
+        self.assertEqual(items[0]["metrics"]["language"], "Python")
+        self.assertEqual(items[0]["metrics"]["stars"], 1234)
+        self.assertEqual(items[0]["metrics"]["forks"], 56)
+
+    def test_bluesky_trending_topics(self):
+        from unittest.mock import patch
+        payload = {"topics": [{
+            "link": "/profile/did:plc:abc/feed/1", "description": "desc",
+            "topic": "topic", "displayName": "Topic Name",
+        }]}
+        with patch.object(hot, "http_json", return_value=payload):
+            items, backend = hot.hot_bluesky(5, "US", 5)
+        self.assertEqual(backend, "bluesky_trending_topics")
+        self.assertEqual(items[0]["title"], "Topic Name")
+        self.assertEqual(items[0]["url"], "https://bsky.app/profile/did:plc:abc/feed/1")
+
+    def test_mastodon_trending_tags(self):
+        from unittest.mock import patch
+        payload = [{
+            "name": "clinteastwood", "url": "https://mastodon.social/tags/clinteastwood",
+            "history": [{"day": "1", "accounts": "357", "uses": "552"}],
+        }]
+        with patch.object(hot, "http_json", return_value=payload):
+            items, backend = hot.hot_mastodon(5, "US", 5)
+        self.assertEqual(backend, "mastodon_trending_tags")
+        self.assertEqual(items[0]["title"], "#clinteastwood")
+        self.assertEqual(items[0]["heat"], 552)
+        self.assertEqual(items[0]["heat_label"], "552 posts")
+
+    def test_wikipedia_filters_non_articles(self):
+        from unittest.mock import patch
+        payload = {"items": [{"articles": [
+            {"article": "Main_Page", "views": 1, "rank": 1},
+            {"article": "Avengers:_Doomsday", "views": 723906, "rank": 2},
+        ]}]}
+        with patch.object(hot, "http_json", return_value=payload):
+            items, backend = hot.hot_wikipedia(5, "US", 5)
+        self.assertEqual(backend, "wikipedia_top_pageviews")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], "Avengers: Doomsday")
+        self.assertEqual(items[0]["heat"], 723906)
+        self.assertEqual(items[0]["url"], "https://en.wikipedia.org/wiki/Avengers:_Doomsday")
+
+    def test_appstore_top_free(self):
+        from unittest.mock import patch
+        payload = {"feed": {"results": [{
+            "name": "App A", "artistName": "Dev", "url": "https://apps.apple.com/app/id1",
+            "genres": ["Utilities"], "releaseDate": "2026-01-01", "id": "1",
+        }]}}
+        with patch.object(hot, "http_json", return_value=payload):
+            items, backend = hot.hot_appstore(5, "GB", 5)
+        self.assertEqual(backend, "appstore_top_free_rss")
+        self.assertEqual(items[0]["title"], "App A")
+        self.assertEqual(items[0]["author"], "Dev")
+        self.assertEqual(items[0]["url"], "https://apps.apple.com/app/id1")
+
+    def test_steam_top_sellers_dedupes(self):
+        from unittest.mock import patch
+        payload = {"top_sellers": {"items": [
+            {"id": 730, "name": "Counter-Strike 2", "final_price": 0, "currency": "USD"},
+            {"id": 730, "name": "Counter-Strike 2", "final_price": 0, "currency": "USD"},
+            {"id": 570, "name": "Dota 2", "final_price": 0, "currency": "USD"},
+        ]}}
+        with patch.object(hot, "http_json", return_value=payload):
+            items, backend = hot.hot_steam(5, "US", 5)
+        self.assertEqual(backend, "steam_top_sellers_api")
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["title"], "Counter-Strike 2")
+        self.assertEqual(items[0]["url"], "https://store.steampowered.com/app/730/")
+        self.assertEqual(items[0]["heat_label"], "Free")
+
 
 class ClusteringTests(unittest.TestCase):
     def test_topic_tokens_chinese_and_english(self):
@@ -460,7 +582,7 @@ class CliTests(unittest.TestCase):
             rc = hot.main(["platforms", "--format", "json"])
         self.assertEqual(rc, 0)
         data = json.loads(buf.getvalue())
-        self.assertEqual(len(data["platforms"]), 12)
+        self.assertEqual(len(data["platforms"]), len(hot.PLATFORMS))
         self.assertEqual(data["version"], hot.__version__)
 
     def test_unknown_platform(self):
@@ -977,9 +1099,9 @@ class BriefTests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertEqual(data["date"], "2026-12-19")
         self.assertEqual(data["title"], "每日热点简报 · 2026-12-19")
         s = data["summary"]
-        self.assertEqual(s["platforms_total"], 12)
+        self.assertEqual(s["platforms_total"], len(hot.PLATFORMS))
         self.assertEqual(s["platforms_included"], 3)
-        self.assertEqual(s["platforms_missing"], 9)
+        self.assertEqual(s["platforms_missing"], len(hot.PLATFORMS) - 3)
         self.assertEqual(s["items_total"], 5)
         self.assertEqual(s["cross_platform_topics"], 1)
         self.assertEqual(s["new_items"], 1)

@@ -44,12 +44,13 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zlib
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -71,6 +72,14 @@ PLATFORMS: List[Tuple[str, str, str, str]] = [
     ("youtube", "YouTube", "key-only", "官方 API（YOUTUBE_API_KEY）；公开 trending 页已下线"),
     ("reddit", "Reddit", "key-or-json", "官方 OAuth 优先；公开 hot.json 常被 403/429"),
     ("threads", "Threads", "key-only", "仅官方 trending_topics，需 THREADS_ACCESS_TOKEN"),
+    ("google_trends", "Google Trends", "free", "每日搜索趋势（按 --region 指定国家）"),
+    ("hackernews", "Hacker News", "free", "首页热帖（按 points 排序）"),
+    ("github", "GitHub", "free", "Trending 每日热门仓库（部分网络需代理）"),
+    ("bluesky", "Bluesky", "free", "趋势话题（部分网络需代理）"),
+    ("mastodon", "Mastodon", "free", "趋势标签（mastodon.social，部分网络需代理）"),
+    ("wikipedia", "Wikipedia", "free", "昨日最多浏览条目（英文站）"),
+    ("appstore", "App Store", "free", "免费应用榜（按 --region 指定国家）"),
+    ("steam", "Steam", "free", "热销榜（按 --region 指定地区）"),
 ]
 
 PLATFORM_ORDER = [p[0] for p in PLATFORMS]
@@ -96,7 +105,12 @@ class FetchError(RuntimeError):
         self.code = code
 
 
-INTL_PLATFORMS = {"x", "tiktok", "youtube", "reddit", "threads"}
+INTL_PLATFORMS = {
+    "x", "tiktok", "youtube", "reddit", "threads",
+    "google_trends", "hackernews", "github", "bluesky", "mastodon",
+    "wikipedia", "appstore", "steam",
+}
+REGION_PLATFORMS = {"x", "tiktok", "youtube", "threads", "google_trends", "appstore", "steam"}
 
 # Proxy rules: scope -> proxy URL, or None to force a direct connection.
 # Scopes: "all", "intl" (overseas platforms), "cn" (mainland platforms) or a slug.
@@ -470,6 +484,36 @@ def unix_to_iso(value: Any) -> Optional[str]:
         return datetime.fromtimestamp(num, tz=timezone.utc).isoformat()
     except (OverflowError, OSError, ValueError):
         return None
+
+
+_REGION_ALIASES = {"UK": "GB"}
+
+
+def _region_code(value: Any, default: str = "US") -> str:
+    """Normalise a region argument to a two-letter code (UK -> GB)."""
+    code = re.sub(r"[^A-Za-z]", "", str(value or default)).upper()[:2] or default
+    return _REGION_ALIASES.get(code, code)
+
+
+def _to_iso_datetime(value: Any) -> Optional[str]:
+    """Parse RFC 2822 (RSS) or ISO-8601 timestamps into ISO-8601."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.isoformat()
+    except (TypeError, ValueError, IndexError):
+        pass
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.isoformat()
+    except ValueError:
+        return clean(text, 40)
 
 
 def _balanced_end(text: str, start: int) -> Optional[int]:
@@ -1127,6 +1171,326 @@ def hot_threads(limit: int, region: str, timeout: float) -> Tuple[List[dict], st
     return out, "threads_official_trending"
 
 
+def hot_google_trends(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    geo = _region_code(region, "US")
+    url = f"https://trends.google.com/trending/rss?geo={urllib.parse.quote(geo)}"
+    text = http_text(
+        url,
+        {"Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8",
+         "Accept-Language": "en-US,en;q=0.9"},
+        timeout,
+    )
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise FetchError("Google Trends RSS is not valid XML", code="parse_error") from exc
+    ns = {"ht": "https://trends.google.com/trending/rss"}
+    rows = root.findall("./channel/item")
+    if not rows:
+        raise FetchError("Google Trends RSS returned no entries", code="empty_result")
+    out = []
+    for row in rows:
+        if len(out) >= limit:
+            break
+        title = clean(row.findtext("title"), 200)
+        if not title:
+            continue
+        traffic = clean(row.findtext("ht:approx_traffic", namespaces=ns), 40)
+        news = row.findall("ht:news_item", ns)
+        news_title = clean(news[0].findtext("ht:news_item_title", namespaces=ns), 200) if news else None
+        news_source = clean(news[0].findtext("ht:news_item_source", namespaces=ns), 80) if news else None
+        summary = " — ".join(x for x in (news_title, news_source) if x) or None
+        out.append(item(
+            len(out) + 1, title,
+            "https://trends.google.com/trends/explore?"
+            + urllib.parse.urlencode({"geo": geo, "q": title}),
+            text=summary,
+            heat=to_int(traffic),
+            heat_label=f"{traffic} searches" if traffic else None,
+            metrics={"approx_traffic": traffic, "news_source": news_source},
+            published_at=_to_iso_datetime(row.findtext("pubDate")),
+        ))
+    if not out:
+        raise FetchError("Google Trends RSS returned no usable entries", code="empty_result")
+    return out, "google_trends_rss"
+
+
+def hot_hackernews(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    n = min(max(limit, 1), 50)
+    url = f"https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage={n}"
+    payload = http_json(url, {"Accept": "application/json", **BROWSER_HEADERS}, timeout)
+    rows = payload.get("hits") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise FetchError("Hacker News front page returned no entries", code="empty_result")
+    clean_rows = [r for r in rows if isinstance(r, dict)]
+    clean_rows.sort(key=lambda r: (-(to_int(r.get("points")) or 0), str(r.get("objectID") or "")))
+    out = []
+    for row in clean_rows[:limit]:
+        title = clean(row.get("title"), 200)
+        if not title:
+            continue
+        oid = str(row.get("objectID") or "")
+        link = row.get("url") if _safe_url(row.get("url")) else (
+            f"https://news.ycombinator.com/item?id={oid}" if oid else None
+        )
+        points = to_int(row.get("points"))
+        out.append(item(
+            len(out) + 1, title, link,
+            text=row.get("story_text"),
+            author=row.get("author"),
+            heat=points,
+            heat_label=f"{points} points" if points is not None else None,
+            metrics={"comments": row.get("num_comments"), "hn_id": oid},
+            published_at=_to_iso_datetime(row.get("created_at")),
+        ))
+    if not out:
+        raise FetchError("Hacker News front page returned no usable entries", code="empty_result")
+    return out, "hackernews_algolia_front_page"
+
+
+def hot_github(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    html_text = http_text(
+        "https://github.com/trending?since=daily",
+        {**BROWSER_HEADERS, "Accept": "text/html,application/xhtml+xml"},
+        timeout,
+    )
+    articles = re.findall(r'<article class="Box-row">(.*?)</article>', html_text, re.S)
+    if not articles:
+        raise FetchError("GitHub Trending returned no repositories (page layout may have changed)",
+                         code="parse_error")
+    out = []
+    for block in articles:
+        if len(out) >= limit:
+            break
+        m = re.search(r'<h2[^>]*>\s*<a[^>]*href="([^"]+)"', block, re.S)
+        if not m:
+            continue
+        href = m.group(1).strip()
+        path = href.split("?")[0].strip("/") if href.startswith("/") else urllib.parse.urlsplit(href).path.strip("/")
+        if "/" not in path:
+            continue
+        repo = path
+        desc_m = re.search(r'<p class="col-9[^"]*">(.*?)</p>', block, re.S)
+        desc = clean(desc_m.group(1), 300) if desc_m else None
+        lang_m = re.search(r'itemprop="programmingLanguage">([^<]+)</span>', block)
+        language = clean(lang_m.group(1), 40) if lang_m else None
+        stars_m = re.search(r'href="[^"]*/stargazers"[^>]*>.*?</svg>\s*([\d,]+)\s*</a>', block, re.S)
+        total_stars = to_int(stars_m.group(1)) if stars_m else None
+        today_m = re.search(r'([\d,]+)\s+stars today', block)
+        stars_today = to_int(today_m.group(1)) if today_m else None
+        forks_m = re.search(r'href="[^"]*/forks"[^>]*>.*?</svg>\s*([\d,]+)\s*</a>', block, re.S)
+        forks = to_int(forks_m.group(1)) if forks_m else None
+        if stars_today is not None:
+            heat_label = f"+{stars_today:,} stars today"
+        elif total_stars is not None:
+            heat_label = f"{total_stars:,} stars"
+        else:
+            heat_label = None
+        out.append(item(
+            len(out) + 1, repo, f"https://github.com/{repo}",
+            text=desc,
+            author=repo.split("/")[0] if "/" in repo else None,
+            heat=stars_today if stars_today is not None else total_stars,
+            heat_label=heat_label,
+            metrics={"language": language, "stars": total_stars, "forks": forks,
+                     "stars_today": stars_today},
+        ))
+    if not out:
+        raise FetchError("GitHub Trending returned no usable repositories", code="empty_result")
+    return out, "github_trending_html"
+
+
+def hot_bluesky(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    n = min(max(limit, 1), 25)
+    url = f"https://public.api.bsky.app/xrpc/app.bsky.unspecced.getTrendingTopics?limit={n}"
+    payload = http_json(url, {"Accept": "application/json", **BROWSER_HEADERS}, timeout)
+    rows = payload.get("topics") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise FetchError("Bluesky trending topics returned no entries", code="empty_result")
+    out = []
+    for row in rows:
+        if len(out) >= limit:
+            break
+        if not isinstance(row, dict):
+            continue
+        title = clean(row.get("displayName") or row.get("topic"), 200)
+        if not title:
+            continue
+        link = str(row.get("link") or "")
+        if link.startswith("/"):
+            link = "https://bsky.app" + link
+        elif not _safe_url(link):
+            link = ""
+        out.append(item(
+            len(out) + 1, title, link or None,
+            text=row.get("description"),
+            metrics={"topic": row.get("topic")},
+        ))
+    if not out:
+        raise FetchError("Bluesky trending topics returned no usable entries", code="empty_result")
+    return out, "bluesky_trending_topics"
+
+
+def hot_mastodon(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    n = min(max(limit, 1), 40)
+    url = f"https://mastodon.social/api/v1/trends/tags?limit={n}"
+    payload = http_json(url, {"Accept": "application/json", **BROWSER_HEADERS}, timeout)
+    rows = payload if isinstance(payload, list) else []
+    if not rows:
+        raise FetchError("Mastodon trending tags returned no entries", code="empty_result")
+    out = []
+    for row in rows:
+        if len(out) >= limit:
+            break
+        if not isinstance(row, dict):
+            continue
+        name = clean(row.get("name"), 120)
+        if not name:
+            continue
+        history = row.get("history") if isinstance(row.get("history"), list) else []
+        latest = history[0] if history and isinstance(history[0], dict) else {}
+        uses = to_int(latest.get("uses"))
+        accounts = to_int(latest.get("accounts"))
+        out.append(item(
+            len(out) + 1, "#" + name, row.get("url"),
+            heat=uses,
+            heat_label=f"{uses:,} posts" if uses is not None else None,
+            metrics={"accounts": accounts, "uses": uses},
+        ))
+    if not out:
+        raise FetchError("Mastodon trending tags returned no usable entries", code="empty_result")
+    return out, "mastodon_trending_tags"
+
+
+def hot_wikipedia(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    today = datetime.now(timezone.utc).date()
+    payload = None
+    used_date = None
+    last_exc: Optional[FetchError] = None
+    for days_back in (1, 2):
+        day = today - timedelta(days=days_back)
+        url = (
+            "https://wikimedia.org/api/rest_v1/metrics/pageviews/top/"
+            f"en.wikipedia/all-access/{day.year}/{day.month:02d}/{day.day:02d}"
+        )
+        try:
+            payload = http_json(url, {"Accept": "application/json", **BROWSER_HEADERS}, timeout)
+            used_date = day.isoformat()
+            break
+        except FetchError as exc:
+            last_exc = exc
+            if exc.code == "http_404" and days_back == 1:
+                continue
+            raise
+    if payload is None:
+        raise last_exc or FetchError("Wikipedia top pageviews returned no data", code="empty_result")
+    items = payload.get("items") if isinstance(payload, dict) else None
+    first = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
+    rows = first.get("articles") if isinstance(first.get("articles"), list) else []
+    if not rows:
+        raise FetchError("Wikipedia top pageviews returned no entries", code="empty_result")
+    skip_prefixes = (
+        "Main_Page", "Special:", "Wikipedia:", "Portal:", "File:", "Help:", "Talk:",
+        "User:", "Category:", "Template:", "Draft:", "Module:", "MediaWiki:",
+    )
+    out = []
+    for row in rows:
+        if len(out) >= limit:
+            break
+        if not isinstance(row, dict):
+            continue
+        article = str(row.get("article") or "")
+        if not article or any(article == p or article.startswith(p) for p in skip_prefixes):
+            continue
+        title = clean(urllib.parse.unquote(article.replace("_", " ")), 200)
+        if not title:
+            continue
+        link = "https://en.wikipedia.org/wiki/" + urllib.parse.quote(
+            article.replace(" ", "_"), safe="()_,-!$&'()*+,;=:@")
+        views = to_int(row.get("views"))
+        out.append(item(
+            len(out) + 1, title, link,
+            heat=views,
+            heat_label=f"{views:,} views" if views is not None else None,
+            metrics={"views": views, "source_rank": row.get("rank")},
+            published_at=used_date,
+        ))
+    if not out:
+        raise FetchError("Wikipedia top pageviews returned no usable entries", code="empty_result")
+    return out, "wikipedia_top_pageviews"
+
+
+def hot_appstore(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    country = _region_code(region, "US").lower()
+    n = min(max(limit, 1), 50)
+    url = f"https://rss.applemarketingtools.com/api/v2/{country}/apps/top-free/{n}/apps.json"
+    payload = http_json(url, {"Accept": "application/json", **BROWSER_HEADERS}, timeout)
+    feed = payload.get("feed") if isinstance(payload, dict) else None
+    rows = feed.get("results") if isinstance(feed, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise FetchError("App Store top free chart returned no entries", code="empty_result")
+    out = []
+    for row in rows:
+        if len(out) >= limit:
+            break
+        if not isinstance(row, dict):
+            continue
+        title = clean(row.get("name"), 200)
+        if not title:
+            continue
+        out.append(item(
+            len(out) + 1, title, row.get("url"),
+            text=row.get("artistName"),
+            author=row.get("artistName"),
+            metrics={"genres": row.get("genres"), "release_date": row.get("releaseDate"),
+                     "app_id": row.get("id")},
+        ))
+    if not out:
+        raise FetchError("App Store top free chart returned no usable entries", code="empty_result")
+    return out, "appstore_top_free_rss"
+
+
+def hot_steam(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    cc = _region_code(region, "US")
+    url = f"https://store.steampowered.com/api/featuredcategories?cc={cc}&l=en"
+    payload = http_json(url, {"Accept": "application/json", **BROWSER_HEADERS}, timeout)
+    section = payload.get("top_sellers") if isinstance(payload, dict) else None
+    rows = section.get("items") if isinstance(section, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise FetchError("Steam top sellers returned no entries", code="empty_result")
+    seen = set()
+    out = []
+    for row in rows:
+        if len(out) >= limit:
+            break
+        if not isinstance(row, dict):
+            continue
+        appid = row.get("id")
+        if appid in seen:
+            continue
+        seen.add(appid)
+        title = clean(row.get("name"), 200)
+        if not title:
+            continue
+        final_price = row.get("final_price")
+        currency = clean(row.get("currency"), 8) or "USD"
+        price_label = None
+        if isinstance(final_price, (int, float)):
+            price_label = "Free" if final_price == 0 else f"{final_price / 100:,.2f} {currency}"
+        out.append(item(
+            len(out) + 1, title,
+            f"https://store.steampowered.com/app/{appid}/" if appid else None,
+            text=price_label,
+            heat=None,
+            heat_label=price_label,
+            metrics={"app_id": appid, "final_price": final_price, "currency": currency,
+                     "discount_percent": row.get("discount_percent")},
+        ))
+    if not out:
+        raise FetchError("Steam top sellers returned no usable entries", code="empty_result")
+    return out, "steam_top_sellers_api"
+
+
 ADAPTERS: Dict[str, Callable[[int, str, float], Tuple[List[dict], str]]] = {
     "bilibili": hot_bilibili,
     "douyin": hot_douyin,
@@ -1140,6 +1504,14 @@ ADAPTERS: Dict[str, Callable[[int, str, float], Tuple[List[dict], str]]] = {
     "youtube": hot_youtube,
     "reddit": hot_reddit,
     "threads": hot_threads,
+    "google_trends": hot_google_trends,
+    "hackernews": hot_hackernews,
+    "github": hot_github,
+    "bluesky": hot_bluesky,
+    "mastodon": hot_mastodon,
+    "wikipedia": hot_wikipedia,
+    "appstore": hot_appstore,
+    "steam": hot_steam,
 }
 
 
@@ -2536,6 +2908,14 @@ PLATFORM_EN: Dict[str, str] = {
     "youtube": "YouTube",
     "reddit": "Reddit",
     "threads": "Threads",
+    "google_trends": "Google Trends",
+    "hackernews": "Hacker News",
+    "github": "GitHub",
+    "bluesky": "Bluesky",
+    "mastodon": "Mastodon",
+    "wikipedia": "Wikipedia",
+    "appstore": "App Store",
+    "steam": "Steam",
 }
 PLATFORM_NOTES_EN: Dict[str, str] = {
     "bilibili": "popular video ranking",
@@ -2550,6 +2930,14 @@ PLATFORM_NOTES_EN: Dict[str, str] = {
     "youtube": "official API (YOUTUBE_API_KEY); the public trending page is retired",
     "reddit": "official OAuth preferred; public hot.json is often 403/429",
     "threads": "official trending_topics only — needs THREADS_ACCESS_TOKEN",
+    "google_trends": "daily search trends (by --region)",
+    "hackernews": "front-page stories (ranked by points)",
+    "github": "daily trending repositories (proxy may be needed)",
+    "bluesky": "trending topics (proxy may be needed)",
+    "mastodon": "trending tags on mastodon.social (proxy may be needed)",
+    "wikipedia": "most-viewed articles yesterday (English Wikipedia)",
+    "appstore": "top free apps (by --region)",
+    "steam": "top sellers (by --region)",
 }
 PLATFORM_DESCRIPTIONS_EN: Dict[str, str] = {
     "bilibili": "Popular videos in China",
@@ -2564,6 +2952,14 @@ PLATFORM_DESCRIPTIONS_EN: Dict[str, str] = {
     "youtube": "YouTube trending videos",
     "reddit": "Reddit r/all hot posts",
     "threads": "Threads trending topics",
+    "google_trends": "Google Trends daily searches",
+    "hackernews": "Hacker News front page",
+    "github": "GitHub Trending repositories",
+    "bluesky": "Bluesky trending topics",
+    "mastodon": "Mastodon trending tags",
+    "wikipedia": "Wikipedia most-viewed articles",
+    "appstore": "App Store top free apps",
+    "steam": "Steam top sellers",
 }
 
 
@@ -4925,7 +5321,7 @@ def fetch_hot(platform: str, *, limit: int = 10, region: str = "US", timeout: fl
         "status": "ok",
         "backend": None,
         "retrieved_at": now_iso(),
-        "region": region.upper() if slug in {"tiktok", "youtube", "threads"} else None,
+        "region": region.upper() if slug in REGION_PLATFORMS else None,
         "limit": limit,
         "count": 0,
         "items": [],
@@ -5128,10 +5524,10 @@ def platforms_md() -> str:
         "|---|---|---|---|---|",
     ]
     needs = {
-        "youtube": "可选 YOUTUBE_API_KEY（无则抓公开 trending 页）",
-        "reddit": "可选 REDDIT_CLIENT_ID/SECRET（无则用公开 hot.json）",
+        "youtube": "必需 YOUTUBE_API_KEY（公开 trending 页已下线）",
+        "reddit": "推荐 REDDIT_CLIENT_ID/SECRET（公开 hot.json 常 403/429）",
         "threads": "必需 THREADS_ACCESS_TOKEN",
-        "tiktok": "无（TikWM，可能 403）",
+        "tiktok": "无（TikWM，可能 403，建议走代理）",
     }
     for slug, name, kind, note in PLATFORMS:
         lines.append(f"| {name} | `{slug}` | {kind} | {note} | {needs.get(slug, '无')} |")
@@ -5615,7 +6011,7 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="social-hot",
-        description="Fetch public hot lists / trending topics across 12 social platforms.",
+        description="Fetch public hot lists / trending topics across 20 social platforms.",
     )
     proxy_help = (
         "Proxy URL (applies to all), 'auto' (detect the system proxy for overseas "
@@ -5649,7 +6045,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_fetch = sub.add_parser("fetch", help="Fetch hot list for one platform or all")
     p_fetch.add_argument("platform", help="Platform slug, or 'all'")
     p_fetch.add_argument("--limit", type=int, default=10)
-    p_fetch.add_argument("--region", default="US", help="Region for tiktok/youtube/threads (default US)")
+    p_fetch.add_argument("--region", default="US", help="Region for x/tiktok/youtube/threads/google_trends/appstore/steam (default US)")
     p_fetch.add_argument("--timeout", type=float, default=15.0)
     p_fetch.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p_fetch.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")

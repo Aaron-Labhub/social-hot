@@ -1,18 +1,18 @@
 # social-hot
 
-> 一个开源的 **Agent Skill**：让 AI 助手一键抓取 12 个社媒平台的公开热榜，做话题聚类与趋势分析，并生成可交互的每日热点网页。
+> 一个开源的 **Agent Skill**：让 AI 助手一键抓取 20 个国内外主流平台的公开热榜，做话题聚类与趋势分析，并生成可交互的每日热点网页。
 
 [![tests](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml/badge.svg)](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-0.11.0-blue)
+![Version](https://img.shields.io/badge/version-0.12.0-blue)
 
-支持平台：**B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads**。
+支持平台：**B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads、Google Trends、Hacker News、GitHub、Bluesky、Mastodon、Wikipedia、App Store、Steam**（共 20 个）。
 
 输出**中英双语**：用户用中文提问时 AI 用中文回复并生成中文网页；英文提问时 AI 用英文回复并生成英文网页。生成的 HTML 页面同时内嵌中英双语，右上角可一键切换。
 
 把它放进你 AI 客户端的 skills 目录，新开一个对话直接说「看看今天的全网热榜」「帮我生成热点简报网页」，AI 就会自动完成抓取、分析、生成页面，并把结果讲给你听。你不需要记任何命令。
 
-> **English Quick Start**: social-hot is an Agent Skill for 12 social platforms (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit and Threads). Drop this folder into your agent's skills directory (e.g. `~/.claude/skills/social-hot` or your client's skills folder) with `SKILL.md` at its root, start a new chat, and ask for "today's social media hot lists", "cross-platform trending topics" or "a daily trending brief webpage with a watchlist". Zero Python dependencies (Python 3.9+ stdlib only). Bilingual output: the agent replies and generates the HTML page in English when you ask in English, and the page still has a zh/EN toggle. Free sources cover most platforms; X/TikTok benefit from a proxy (`--proxy auto`), and YouTube/Reddit/Threads can optionally use your own API keys.
+> **English Quick Start**: social-hot is an Agent Skill for 20 social platforms (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit, Threads, Google Trends, Hacker News, GitHub, Bluesky, Mastodon, Wikipedia, App Store and Steam). Drop this folder into your agent's skills directory (e.g. `~/.claude/skills/social-hot` or your client's skills folder) with `SKILL.md` at its root, start a new chat, and ask for "today's social media hot lists", "cross-platform trending topics" or "a daily trending brief webpage with a watchlist". Zero Python dependencies (Python 3.9+ stdlib only). Bilingual output: the agent replies and generates the HTML page in English when you ask in English, and the page still has a zh/EN toggle. Free sources cover most platforms; X/TikTok/GitHub/Bluesky/Mastodon and other overseas platforms benefit from a proxy (`--proxy auto`), and YouTube/Reddit/Threads can optionally use your own API keys.
 
 ---
 
@@ -92,8 +92,16 @@ AI 会根据你当前使用的语言输出中文或英文结果；网页右上�
 | YouTube | 需要 `YOUTUBE_API_KEY` | 官方 Data API v3；公开 trending 页面已下线 |
 | Reddit | 建议配置 `REDDIT_CLIENT_ID`、`REDDIT_CLIENT_SECRET` | 免费 OAuth 应用；公开 JSON 接口常被 403/429 |
 | Threads | 需要 `THREADS_ACCESS_TOKEN` | 官方接口仅支持 BR / JP / TW / US / VN 部分地区 |
+| Google Trends | 直连或代理 | 每日搜索趋势 RSS；按 `--region` 指定国家 |
+| Hacker News | 直连或代理 | 首页热帖，按 points 排序 |
+| GitHub | 建议走代理 | Trending 每日热门仓库；部分网络直连受限 |
+| Bluesky | 建议走代理 | 官方趋势话题 API；部分网络直连受限 |
+| Mastodon | 建议走代理 | mastodon.social 趋势标签 API；部分网络直连受限 |
+| Wikipedia | 直连或代理 | 英文站昨日最多浏览条目（自动过滤非条目页） |
+| App Store | 直连或代理 | Apple RSS 免费应用榜；按 `--region` 指定国家 |
+| Steam | 直连或代理 | 官方热销榜；按 `--region` 指定地区 |
 
-**首次使用建议**：先让 AI 执行 `doctor --live`，它会真实探测 12 平台连通性，告诉你当前环境哪些平台可用、哪些缺 Key/代理。然后再决定是否配置环境变量或加 `--proxy auto`。
+**首次使用建议**：先让 AI 执行 `doctor --live`，它会真实探测 20 平台连通性，告诉你当前环境哪些平台可用、哪些缺 Key/代理。然后再决定是否配置环境变量或加 `--proxy auto`。
 
 - **海外走代理**：对 AI 说「海外平台走代理」，它会自动加上代理自动探测（macOS 系统代理 → 环境变量 → 常见本地端口），国内平台保持直连。
 - **配置 Key（可选）**：在系统环境变量中设置好上述变量后再启动 AI 客户端即可。Key 只从环境变量读取，不会写进快照、网页或日志。没配置时对应平台会返回明确原因（`missing_token` / `http_403`），AI 会如实告诉你哪几个没抓到，不会冒充数据。
@@ -117,9 +125,10 @@ AI 会根据你当前使用的语言输出中文或英文结果；网页右上�
 
 1. **热度口径各平台不同**（热度值 / 播放 / 搜索人数 / 无热度），不能跨平台直接比数值大小。
 2. 抖音、微博、快手可能有置顶或推广位（`heat=0` 占位已视为无热度）；展示顺序以列表位次为准。
-3. 微信公众号是精选推荐流、X 默认是美国区趋势，结论中应注意口径。
+3. 微信公众号是精选推荐流、X 默认是美国区趋势、Wikipedia 为英文站最多浏览条目、App Store 为免费应用榜、Steam 为热销榜，结论中应注意口径。
 4. 跨平台聚类、自动标签与「共振结论」都是规则启发式，可能有个别误合并或漏合并。
 5. 平台接口随时可能调整，抓取失败时请如实参考返回的错误码（`http_403` 风控、`http_429` 限流、`timeout` 超时、`parse_error` 页面改版等）。可先跑 `doctor --live` 定位是网络、风控还是缺凭据。
+6. GitHub Trending、Bluesky、Mastodon 等海外平台在部分网络下需要代理；Google Trends / App Store / Steam 可用 `--region` 切换国家或地区（`UK` 自动映射为 `GB`）。
 
 ## 项目结构与开发者
 
