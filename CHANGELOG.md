@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.2 (2026-12-23)
+
+- Marketplace / cross-client readiness: SKILL.md `description` is now English-first with Chinese trigger terms; execution instructions explicitly require absolute paths to `scripts/hot.py` (works when agents like Claude Code / Cursor / Copilot run from a different working directory)
+- README adds an English quick start and client-neutral skill folder install examples (WorkBuddy and Claude Code)
+
 ## 0.10.1 (2026-12-23)
 
 - Position as a pure Agent Skill open-source project: removed `pyproject.toml` and the `social-hot` pip/console-script entry point (no more pip/pipx/uv CLI installation)

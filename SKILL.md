@@ -1,6 +1,6 @@
 ---
 name: social-hot
-description: 抓取 12 个社媒平台的公开热榜 / 热门话题（B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads），输出带排名、链接、热度的 Markdown 或 JSON，支持跨平台话题聚类、关注词 watchlist（自定义+预设词包）、自动标签、共振结论与异常预警、人工批注导出、快照变化对比、趋势分析（持续在榜、热度增速、扩散顺序）、每日热点简报（Markdown / 自包含 HTML 网页，带搜索筛选、排名 sparkline、历史归档与日期切换）、内置系统定时任务（launchd / cron 自动抓取并更新网页）与连通性实测。当用户要"看热榜""今日热点""各平台热门话题""什么新上榜了""哪些话题持续在榜/升温/扩散""生成每日热点简报/热点网页""定时抓取热榜""trending""热榜抓不到/哪个平台挂了"时使用。
+description: Cross-platform social media hot-list and trending topics Skill covering 12 platforms (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit, Threads) with cross-platform topic clustering, snapshot diff, persistence/heat-growth/diffusion trend analysis, watchlist briefs and self-contained HTML dashboards. Use when the user asks for social media trends, hot lists, trending topics, viral topics, 全网热榜, 今日热点, 热点追踪, 趋势分析 or 热点简报.
 ---
 
 # social-hot
@@ -9,7 +9,7 @@ description: 抓取 12 个社媒平台的公开热榜 / 热门话题（B站、�
 
 ## 用法
 
-在 skill 目录下执行（也可用绝对路径；以下命令供 AI 内部调用，面向用户的 README 不教命令行用法）：
+以下命令供 AI 内部调用。**无论用户用什么客户端（Claude Code / Cursor / Copilot / WorkBuddy 等），执行时都必须把 `scripts/hot.py` 替换为本 `SKILL.md` 所在 skill 目录的绝对路径**（例如 `python3 -IB /abs/path/to/social-hot/scripts/hot.py ...`），不要假设当前工作目录就在 skill 目录里。示例中简写为 `scripts/hot.py`：
 
 ```bash
 # 查看支持平台
@@ -81,6 +81,8 @@ python3 -IB scripts/hot.py schedule uninstall
 `trend` 子命令：`--dir DIR`（必填）、`--platform SLUG|all`、`--window N`（每平台最多取最近 N 份快照，默认 20，0 为全部）、`--top N`（每个列表最多 N 条，默认 5，0 为全部）、`--min-streak N`（持续在榜最少连续轮次，默认 2）、`--as-of YYYY-MM-DD`、`--format`。
 
 `brief` 子命令：`--dir DIR`（必填）、`--date YYYY-MM-DD`（默认取目录中最新有快照的日期）、`--platform SLUG|all`、`--top N`（默认 5）、`--title TEXT`、`--output FILE`、`--output-dir DIR`（html 写 `DIR/index.html` 并归档到 `DIR/archive/<日期>.html`、`DIR/archive/manifest.json`、`DIR/archive/index.html`；md/json 写 `DIR/social-hot-每日简报-<日期>.md/.json`）、`--refresh N`（html 刷新间隔秒数，0 关闭；有 JS 时保持筛选与滚动位置且只在数据变化时重载）、`--archive-all`（html + output-dir 时回填所有快照日期的归档页）、`--watch "词1,词2"`（自定义关注词）、`--watch-pack NAME`（预设词包 ai/policy/finance/tech/all，可重复或逗号分隔）、`--format markdown|json|html`。
+
+`--region`（地区）：影响 `x` / `tiktok` / `youtube` / `threads` 的地区榜单，默认 `US`。
 
 `schedule` 子命令：`install|uninstall|status`，`--backend auto|launchd|cron`（auto：macOS 用 launchd，其余 crontab）、`--times 09:00,14:00,21:00`、`--brief-time 21:05`（空字符串禁用）、`--snap-dir DIR`、`--brief-dir DIR`（页面与日志目录）、`--log FILE`、`--limit 10`、`--keep 90`、`--top 5`、`--refresh 300`、`--python PATH`（定时任务使用的解释器，建议显式指定稳定的系统 Python）、`--proxy RULES`（写入定时抓取命令，推荐 `auto`）、`--watch` / `--watch-pack`（写入定时简报命令的默认关注词）、`--dry-run`。定时抓取默认写入 `<brief-dir>/audit.jsonl` 审计日志。每个抓取时间点执行「fetch 存快照 → brief --format html 覆盖 index.html 并归档当日」，`--brief-time` 再单独刷新一次页面；不依赖任何外部调度平台。
 

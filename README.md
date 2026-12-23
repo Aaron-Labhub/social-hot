@@ -4,11 +4,13 @@
 
 [![tests](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml/badge.svg)](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-0.10.1-blue)
+![Version](https://img.shields.io/badge/version-0.10.2-blue)
 
 支持平台：**B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads**。
 
 把它放进你 AI 客户端的 skills 目录，新开一个对话直接说「看看今天的全网热榜」「帮我生成热点简报网页」，AI 就会自动完成抓取、分析、生成页面，并把结果讲给你听。你不需要记任何命令。
+
+> **English Quick Start**: social-hot is an Agent Skill for 12 social platforms (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit and Threads). Drop this folder into your agent's skills directory (e.g. `~/.claude/skills/social-hot` or your client's skills folder) with `SKILL.md` at its root, start a new chat, and ask for "today's social media hot lists", "cross-platform trending topics" or "a daily trending brief webpage with a watchlist". Zero Python dependencies (Python 3.9+ stdlib only). Free sources cover most platforms; X/TikTok benefit from a proxy (`--proxy auto`), and YouTube/Reddit/Threads can optionally use your own API keys.
 
 ---
 
@@ -32,14 +34,18 @@
 - **Python 3.9 或更高版本**：纯标准库实现，**不需要 pip 安装任何依赖**。macOS / Linux 自带的 `python3` 即可。
 - **一个支持 Agent Skills 的 AI 客户端**：例如 WorkBuddy、Claude Code 等。
 
-### 方式一：安装到 WorkBuddy
+### 方式一：手动放进 skills 目录（适用各类 Agent 客户端）
 
 把仓库克隆到 skills 目录（目录第一层就是 `SKILL.md`）：
 
 ```bash
-# 全局安装：所有项目、所有新对话都能用（推荐）
+# WorkBuddy（全局，所有项目可用）：
 mkdir -p ~/.workbuddy-ai/skills
 git clone https://github.com/Aaron-Labhub/social-hot.git ~/.workbuddy-ai/skills/social-hot
+
+# Claude Code（示例；其他支持 Agent Skills 的客户端放进各自 skills 目录即可）：
+mkdir -p ~/.claude/skills
+git clone https://github.com/Aaron-Labhub/social-hot.git ~/.claude/skills/social-hot
 ```
 
 如果只想在某个项目里用，改成放到项目目录下：
