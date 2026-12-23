@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0 (2026-12-23)
+
+- **中英双语输出与网页语言切换**：CLI、Markdown、JSON 和 HTML 全面支持 `--lang zh|en` / `-L`（默认读取 `SOCIAL_HOT_LANG`）；HTML 页面内嵌中英双语 DOM，右上角一键切换；`schedule install --lang en` 把语言参数写入定时任务
+- **首次基线体验优化**：首次 `fetch --save-dir` 只有单份快照时，简报页给出友好提示“已为 N 个平台完成首轮基线采集，下一轮后自动显示换榜与趋势”，第二轮抓取后提示自动消失
+- **同步/扩散判定**：同一轮（<10 分钟）多平台话题显示“同步上榜 / at the same time”；真实跨时段扩散（≥10 分钟）才显示“扩散 / spread over”，中英一致
+- 英文渲染器补齐：diff / trend / archive index 均支持英文输出；平台名、标签、统计卡、关注预设按钮、下拉选项、数据说明等全部本地化
+- 新增离线测试覆盖双语、基线提示、同步/扩散、归档页语言传递等场景：133 个测试全部通过（Python 3.9 / 3.13）
+- SKILL.md 增加首次使用 `doctor --live` 引导、8+4 平台能力分层、语言切换说明与失败/调度排查指引；README 同步更新
+
 ## 0.10.2 (2026-12-23)
 
 - Marketplace / cross-client readiness: SKILL.md `description` is now English-first with Chinese trigger terms; execution instructions explicitly require absolute paths to `scripts/hot.py` (works when agents like Claude Code / Cursor / Copilot run from a different working directory)

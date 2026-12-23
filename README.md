@@ -4,13 +4,15 @@
 
 [![tests](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml/badge.svg)](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-0.10.2-blue)
+![Version](https://img.shields.io/badge/version-0.11.0-blue)
 
 支持平台：**B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads**。
 
+输出**中英双语**：用户用中文提问时 AI 用中文回复并生成中文网页；英文提问时 AI 用英文回复并生成英文网页。生成的 HTML 页面同时内嵌中英双语，右上角可一键切换。
+
 把它放进你 AI 客户端的 skills 目录，新开一个对话直接说「看看今天的全网热榜」「帮我生成热点简报网页」，AI 就会自动完成抓取、分析、生成页面，并把结果讲给你听。你不需要记任何命令。
 
-> **English Quick Start**: social-hot is an Agent Skill for 12 social platforms (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit and Threads). Drop this folder into your agent's skills directory (e.g. `~/.claude/skills/social-hot` or your client's skills folder) with `SKILL.md` at its root, start a new chat, and ask for "today's social media hot lists", "cross-platform trending topics" or "a daily trending brief webpage with a watchlist". Zero Python dependencies (Python 3.9+ stdlib only). Free sources cover most platforms; X/TikTok benefit from a proxy (`--proxy auto`), and YouTube/Reddit/Threads can optionally use your own API keys.
+> **English Quick Start**: social-hot is an Agent Skill for 12 social platforms (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit and Threads). Drop this folder into your agent's skills directory (e.g. `~/.claude/skills/social-hot` or your client's skills folder) with `SKILL.md` at its root, start a new chat, and ask for "today's social media hot lists", "cross-platform trending topics" or "a daily trending brief webpage with a watchlist". Zero Python dependencies (Python 3.9+ stdlib only). Bilingual output: the agent replies and generates the HTML page in English when you ask in English, and the page still has a zh/EN toggle. Free sources cover most platforms; X/TikTok benefit from a proxy (`--proxy auto`), and YouTube/Reddit/Threads can optionally use your own API keys.
 
 ---
 
@@ -22,7 +24,7 @@
 | 「哪些话题同时上了好几个平台的热搜？」 | 跨平台话题聚类（支持 `#话题#`、短词与同平台多条），找出多平台共振话题 |
 | 「帮我抓一轮存下来，待会看看什么新上榜了」 | 保存带时间戳的本地快照，对比上一份给出新上榜 / 掉榜 / 排名变化（自动对齐榜单条数深度） |
 | 「哪些话题持续在榜、在升温、扩散路径是什么？」 | 基于多轮快照计算持续在榜、热度增速（无热度值时按排名上升）和跨平台扩散先后顺序 |
-| 「生成一个每日热点网页放桌面」 | 生成自包含 HTML 网页（内联样式与脚本，离线 `file://` 可直接打开）：<br>· **重点关注**：自定义关注词 + 预设词包（AI / 政策 / 财经 / 科技），网页上随时输入或点选<br>· **自动标签与筛选**：8 类规则标签多选筛选，和搜索、平台筛选联动<br>· **共振结论**：一句话总结跨平台扩散路径<br>· **数据哨兵**：平台缺失、换榜异常、热度翻倍自动提醒<br>· **人工批注**：每条可写备注、只看批注、导出 Markdown<br>· 排名 sparkline、折叠列表、深浅色、历史归档与日期切换、过期提醒、快捷键 |
+| 「生成一个每日热点网页放桌面」 | 生成自包含 HTML 网页（内联样式与脚本，离线 `file://` 可直接打开）：<br>· **重点关注**：自定义关注词 + 预设词包（AI / 政策 / 财经 / 科技），网页上随时输入或点选<br>· **自动标签与筛选**：8 类规则标签多选筛选，和搜索、平台筛选联动<br>· **共振结论**：一句话总结跨平台扩散路径<br>· **数据哨兵**：平台缺失、换榜异常、热度翻倍自动提醒<br>· **人工批注**：每条可写备注、只看批注、导出 Markdown<br>· **中英双语页面**：右上角一键切换，初始语言跟随你的提问语言<br>· 排名 sparkline、折叠列表、深浅色、历史归档与日期切换、过期提醒、快捷键 |
 | 「每天早中晚自动帮我更新这个网页」 | 把采集和简报刷新注册进系统自带的调度器（macOS launchd / Linux cron），无需打开 AI 客户端 |
 
 ---
@@ -72,6 +74,9 @@ Skill 列表在**新对话启动时**加载，所以装好后请新开一个对�
 - 「用 social-hot 看看今天的全网热榜」
 - 「帮我生成一份热点简报网页，加上 AI 和政策方向的预设关注词」
 - 「帮我设置每天早上 9 点和晚上 9 点自动更新热点网页」
+- 或直接用英文："Show me today's trending topics across platforms" / "Generate an English daily brief page"
+
+AI 会根据你当前使用的语言输出中文或英文结果；网页右上角仍可手动切换。
 
 ---
 
@@ -88,8 +93,11 @@ Skill 列表在**新对话启动时**加载，所以装好后请新开一个对�
 | Reddit | 建议配置 `REDDIT_CLIENT_ID`、`REDDIT_CLIENT_SECRET` | 免费 OAuth 应用；公开 JSON 接口常被 403/429 |
 | Threads | 需要 `THREADS_ACCESS_TOKEN` | 官方接口仅支持 BR / JP / TW / US / VN 部分地区 |
 
+**首次使用建议**：先让 AI 执行 `doctor --live`，它会真实探测 12 平台连通性，告诉你当前环境哪些平台可用、哪些缺 Key/代理。然后再决定是否配置环境变量或加 `--proxy auto`。
+
 - **海外走代理**：对 AI 说「海外平台走代理」，它会自动加上代理自动探测（macOS 系统代理 → 环境变量 → 常见本地端口），国内平台保持直连。
 - **配置 Key（可选）**：在系统环境变量中设置好上述变量后再启动 AI 客户端即可。Key 只从环境变量读取，不会写进快照、网页或日志。没配置时对应平台会返回明确原因（`missing_token` / `http_403`），AI 会如实告诉你哪几个没抓到，不会冒充数据。
+- **首次抓取只有基线**：第一次 `fetch all --save-dir` 后简报页会提示“已为 N 个平台完成首轮基线采集，下一轮后自动显示换榜与趋势”，第二次抓取后才会出现新上榜/掉榜/趋势。
 
 ## 工作原理
 
@@ -111,7 +119,7 @@ Skill 列表在**新对话启动时**加载，所以装好后请新开一个对�
 2. 抖音、微博、快手可能有置顶或推广位（`heat=0` 占位已视为无热度）；展示顺序以列表位次为准。
 3. 微信公众号是精选推荐流、X 默认是美国区趋势，结论中应注意口径。
 4. 跨平台聚类、自动标签与「共振结论」都是规则启发式，可能有个别误合并或漏合并。
-5. 平台接口随时可能调整，抓取失败时请如实参考返回的错误码（`http_403` 风控、`http_429` 限流、`timeout` 超时、`parse_error` 页面改版等）。
+5. 平台接口随时可能调整，抓取失败时请如实参考返回的错误码（`http_403` 风控、`http_429` 限流、`timeout` 超时、`parse_error` 页面改版等）。可先跑 `doctor --live` 定位是网络、风控还是缺凭据。
 
 ## 项目结构与开发者
 

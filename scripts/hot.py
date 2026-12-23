@@ -49,7 +49,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.10.2"
+__version__ = "0.11.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1376,18 +1376,21 @@ def _fmt_num(value: Any) -> str:
         return str(value)
 
 
-def _fmt_span(minutes: Optional[int]) -> str:
+def _fmt_span(minutes: Optional[int], lang: Any = None) -> str:
+    en = _lang_full(lang) == "en"
     if minutes is None:
         return "-"
     if minutes < 60:
-        return f"{minutes} 分钟"
+        return f"{minutes} min" if en else f"{minutes} 分钟"
     if minutes < 1440:
         hours = minutes / 60.0
         if abs(hours - round(hours)) < 0.05:
-            return f"{int(round(hours))} 小时"
-        return f"{hours:.1f} 小时"
+            return f"{int(round(hours))} h" if en else f"{int(round(hours))} 小时"
+        return f"{hours:.1f} h" if en else f"{hours:.1f} 小时"
     days, rem = divmod(int(minutes), 1440)
     hours = rem // 60
+    if en:
+        return f"{days} d {hours} h" if hours else f"{days} d"
     return f"{days} 天 {hours} 小时" if hours else f"{days} 天"
 
 
@@ -1399,6 +1402,15 @@ def _depth_note(row: Dict[str, Any]) -> str:
         return ""
     return (f"按共同深度 #1–{compared} 对比"
             f"（上份 {depth.get('previous')} 条 / 本份 {depth.get('current')} 条）")
+
+
+def _depth_note_en(row: Dict[str, Any]) -> str:
+    depth = row.get("depth") or {}
+    compared = depth.get("compared")
+    if not row.get("truncated") or not compared:
+        return ""
+    return (f"compared at shared depth #1–{compared} "
+            f"(previous {depth.get('previous')} / current {depth.get('current')} items)")
 
 
 def _growth_pct(delta: int, base: int) -> float:
@@ -1605,6 +1617,8 @@ def diff_snapshots(directory: str, platforms: Optional[List[str]] = None,
 
 
 def render_diff_md(data: Dict[str, Any]) -> str:
+    if _lang_full(None) == "en":
+        return _render_diff_md_en(data)
     compared = [r for r in data["platforms"] if r["status"] == "ok"]
     missing = [r for r in data["platforms"] if r["status"] == "no_snapshot"]
     mode = "首次快照 → 最新快照" if data.get("compare_to") == "first" else "相邻两次快照"
@@ -1657,6 +1671,63 @@ def render_diff_md(data: Dict[str, Any]) -> str:
                 lines.append(f"  - {arrow}{abs(it['delta'])} #{it['prev_rank']} → #{it['rank']} {it['title']}")
         if not (r["new"] or r["dropped"] or r["moved"]):
             lines.append("- 与上次快照一致")
+    return "\n".join(lines).strip() + "\n"
+
+
+def _render_diff_md_en(data: Dict[str, Any]) -> str:
+    compared = [r for r in data["platforms"] if r["status"] == "ok"]
+    missing = [r for r in data["platforms"] if r["status"] == "no_snapshot"]
+    mode = "first snapshot -> latest snapshot" if data.get("compare_to") == "first" else "consecutive snapshots"
+    lines = [
+        "# Hot list changes",
+        "",
+        f"- Generated: {data['generated_at']} | Snapshot dir: `{data['dir']}`",
+        f"- Comparison: {mode}",
+        f"- Summary: {len(compared)} platform(s) with a comparison baseline | "
+        f"{sum(len(r['new']) for r in compared)} new | "
+        f"{sum(len(r['dropped']) for r in compared)} dropped | "
+        f"{sum(len(r['moved']) for r in compared)} moved | {len(missing)} without snapshots",
+    ]
+    for r in data["platforms"]:
+        lines.append("")
+        name = platform_name(r["platform"], "en") or r["name"]
+        head = f"## {name} `{r['platform']}`"
+        if r["status"] == "no_snapshot":
+            lines.append(f"{head} — no snapshot")
+            continue
+        if r["status"] == "baseline":
+            lines.append(f"{head} — only 1 snapshot ({r['current_at']}), no comparison baseline yet")
+            continue
+        if r["status"] != "ok":
+            lines.append(f"{head} — {r['status']}: {r.get('message')}")
+            continue
+        lines.append(
+            f"{head} — {len(r['new'])} new | {len(r['dropped'])} dropped | {len(r['moved'])} moved"
+        )
+        lines.append(f"- Compared: {r['previous_at']} -> {r['current_at']}")
+        if r.get("truncated"):
+            lines.append(f"- Note: {_depth_note_en(r)}")
+        if r["new"]:
+            lines.append("- **New**")
+            for it in r["new"]:
+                line = f"  - #{it['rank']} {it['title']}"
+                if it.get("url"):
+                    line += f" <{it['url']}>"
+                lines.append(line)
+        if r["dropped"]:
+            lines.append("- **Dropped**")
+            for it in r["dropped"]:
+                line = f"  - was #{it['prev_rank']} {it['title']}"
+                if it.get("url"):
+                    line += f" <{it['url']}>"
+                lines.append(line)
+        if r["moved"]:
+            lines.append("- **Moved**")
+            for it in r["moved"]:
+                arrow = "↑" if it["delta"] > 0 else "↓"
+                lines.append(f"  - {arrow}{abs(it['delta'])} #{it['prev_rank']} -> #{it['rank']} {it['title']}")
+        if not (r["new"] or r["dropped"] or r["moved"]):
+            lines.append("- No changes vs. the previous snapshot")
     return "\n".join(lines).strip() + "\n"
 
 
@@ -1943,6 +2014,8 @@ def trend_snapshots(directory: str, platforms: Optional[List[str]] = None, windo
 
 
 def render_trend_md(data: Dict[str, Any]) -> str:
+    if _lang_full(None) == "en":
+        return _render_trend_md_en(data)
     s = data["summary"]
     window_text = f"每平台最近 {data['window']} 份快照" if data.get("window") else "全部快照"
     lines = [
@@ -2021,6 +2094,87 @@ def render_trend_md(data: Dict[str, Any]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+def _render_trend_md_en(data: Dict[str, Any]) -> str:
+    s = data["summary"]
+    window_text = (f"last {data['window']} snapshots per platform" if data.get("window") else "all snapshots")
+    lines = [
+        "# Hot list trend analysis",
+        "",
+        f"- Generated: {data['generated_at']} | Snapshot dir: `{data['dir']}`",
+        f"- Window: {window_text}" + (f" | as of {data['as_of']}" if data.get("as_of") else ""),
+        f"- Summary: {s['platforms_with_trend']} platform(s) with trend data | {s['persistent_items']} persistent"
+        f" | {s['rising_items']} rising | {s['diffusion_topics']} diffusion topic(s)",
+        "",
+        f"## Cross-platform diffusion order ({len(data['diffusion'])} group(s))",
+        "",
+    ]
+    if not data["diffusion"]:
+        lines.append("- No topic appeared on 2+ platforms within the window.")
+    top = data.get("top") or 0
+    diffusion = data["diffusion"][:top] if top else data["diffusion"]
+    for idx, c in enumerate(diffusion, 1):
+        chain = " → ".join(
+            f"{platform_name(o['platform'], 'en') or o['name']} #{o['rank']} ({_short_time(o['first_seen'])})"
+            for o in c["order"]
+        )
+        lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} platforms, span {_fmt_span(c['span_minutes'], 'en')}: {chain}")
+        for o in c["order"]:
+            line = f"   - {platform_name(o['platform'], 'en') or o['name']} #{o['rank']} ({_short_time(o['first_seen'])}): {o['title']}"
+            if o.get("url"):
+                line += f" <{o['url']}>"
+            lines.append(line)
+
+    for r in data["platforms"]:
+        lines.append("")
+        name = platform_name(r["platform"], "en") or r["name"]
+        head = f"## {name} `{r['platform']}`"
+        if r["status"] == "no_snapshot":
+            lines.append(f"{head} — no snapshot")
+            continue
+        if r["status"] == "baseline":
+            lines.append(f"{head} — only 1 snapshot ({_short_time(r['last_at'])}); trend analysis needs at least 2")
+            continue
+        if r["status"] != "ok":
+            lines.append(f"{head} — {r['status']}: {r.get('message')}")
+            continue
+        lines.append(
+            f"{head} — {r['snapshot_count']} snapshots"
+            f" ({_short_time(r['first_at'])} → {_short_time(r['last_at'])})"
+        )
+        lines.append(f"- **Persistent** (streak ≥{data['min_streak']}, {r['persistent_total']} total)")
+        if r["persistent"]:
+            for p in r["persistent"]:
+                extra = f"{p['streak']} in a row | seen in {p['appearances']}/{p['snapshots_total']} snapshots"
+                if p.get("rank_delta"):
+                    arrow = "↑" if p["rank_delta"] > 0 else "↓"
+                    extra += f" | rank {arrow}{abs(p['rank_delta'])}"
+                line = f"  - #{p['rank']} {p['title']} — {extra}"
+                if p.get("url"):
+                    line += f" <{p['url']}>"
+                lines.append(line)
+        else:
+            lines.append("  - none")
+        lines.append(f"- **Heat growth** ({r['rising_total']} total)")
+        if r["rising"]:
+            for p in r["rising"]:
+                rank_desc = (f"#{p['first_rank']} → #{p['rank']}"
+                             if p.get("first_rank") is not None else f"#{p['rank']}")
+                if p["basis"] == "heat":
+                    desc = f"heat +{p['heat_growth_pct']}% ({_fmt_num(p['first_heat'])} → {_fmt_num(p['heat'])}"
+                    if p.get("span_minutes") is not None:
+                        desc += f", {_fmt_span(p['span_minutes'], 'en')}"
+                    desc += ")"
+                else:
+                    desc = f"no heat value, rank ↑{p['rank_delta']}"
+                line = f"  - {p['title']} — {desc} | {rank_desc}"
+                if p.get("url"):
+                    line += f" <{p['url']}>"
+                lines.append(line)
+        else:
+            lines.append("  - none")
+    return "\n".join(lines).strip() + "\n"
+
+
 _HISTORY_WINDOW = 12
 
 
@@ -2076,6 +2230,18 @@ WATCH_PRESETS: Dict[str, Tuple[str, List[str]]] = {
     "finance": ("财经商业", ["融资", "收购", "上市", "IPO", "股价", "财报", "市值"]),
     "tech": ("科技与产业", ["芯片", "半导体", "机器人", "新能源", "固态电池", "量子"]),
 }
+WATCH_PRESETS_EN: Dict[str, str] = {
+    "ai": "AI & Artificial Intelligence",
+    "policy": "Policy & Regulation",
+    "finance": "Finance & Business",
+    "tech": "Tech & Industry",
+}
+
+def _preset_label(key: str, lang: Any = None) -> str:
+    label = WATCH_PRESETS[key][0]
+    if _lang_full(lang) == "en":
+        return WATCH_PRESETS_EN.get(key, label)
+    return label
 _WATCH_SPLIT_RE = re.compile(r"[,，、;；\n]+")
 _MAX_WATCH_KEYWORDS = 30
 _MAX_WATCH_LEN = 40
@@ -2091,6 +2257,89 @@ TAG_RULES: List[Tuple[str, List[str]]] = [
     ("生活消费", ["消费", "奶茶", "餐饮", "旅游", "酒店", "机票", "外卖", "电商", "降价", "涨价", "品牌"]),
 ]
 TAG_NAMES: List[str] = [name for name, _kws in TAG_RULES]
+TAG_NAMES_EN: List[str] = [
+    "Policy", "Finance", "Tech & AI", "Auto & Mobility",
+    "World", "Society", "Entertainment", "Lifestyle",
+]
+
+# Language of generated prose (markdown / verdicts / alerts / platform notes).
+# HTML pages carry both languages and switch client-side (html[data-lang]).
+_LANG = "zh"
+_LANG_SHORT = {"en": "zh"}   # per-thread override consumed once by the next render call
+
+
+def _lang_full(lang: Any) -> str:
+    """Normalize a language code to 'en' or 'zh'. None -> active language
+    (per-thread override for the current rendering call, else the module default)."""
+    if lang is None:
+        lang = getattr(_TLS, "lang", None) or _LANG
+    code = str(lang).strip().lower().replace("_", "-")
+    return "zh" if code.startswith("zh") else "en"
+
+
+class _LangScope:
+    """Context manager: set the active output language for the current thread."""
+
+    def __init__(self, lang: Any):
+        self.lang = _lang_full(lang)
+
+    def __enter__(self):
+        self._prev = getattr(_TLS, "lang", None)
+        _TLS.lang = self.lang
+        return self
+
+    def __exit__(self, *exc):
+        _TLS.lang = self._prev
+        return False
+
+
+def set_lang(lang: Any) -> str:
+    """Set the module-default output language ('en' / 'zh')."""
+    global _LANG
+    code = str(lang).strip().lower().replace("_", "-") if lang is not None else ""
+    _LANG = "en" if code.startswith("en") else "zh"
+    # A stale per-thread override would shadow the new module default.
+    if hasattr(_TLS, "lang"):
+        del _TLS.lang
+    return _LANG
+
+
+def _detect_lang(*texts: Any) -> str:
+    """Guess output language from the user's text: Chinese if it contains Han characters."""
+    joined = " ".join(str(t or "") for t in texts)
+    return "zh" if re.search(r"[\u4e00-\u9fff]", joined) else "en"
+
+
+def _L(en: str, zh: str, lang: Any = None) -> str:
+    """Pick the English or Chinese text for the active language."""
+    return en if _lang_full(lang) == "en" else zh
+
+
+def _count_unit(unit: str, lang: Any = None) -> str:
+    """Localize the Chinese count unit ('组' / '条') for English output."""
+    if _lang_full(lang) != "en":
+        return unit
+    return {"组": " groups", "条": " items", "个": " platforms"}.get(unit, " " + unit)
+
+
+def _tag_name_zh(name: Any, lang: Any = None) -> str:
+    """Display a tag in the requested language (tags are stored internally in Chinese)."""
+    if _lang_full(lang) == "zh":
+        return str(name)
+    try:
+        return TAG_NAMES_EN[TAG_NAMES.index(name)]
+    except ValueError:
+        return str(name)
+
+
+def _tag_internal(name: Any) -> str:
+    """Inverse of _tag_name_zh: accept either the Chinese or English tag name."""
+    text = str(name)
+    if text in TAG_NAMES:
+        return text
+    if text in TAG_NAMES_EN:
+        return TAG_NAMES[TAG_NAMES_EN.index(text)]
+    return text
 _KW_CACHE: Dict[str, Any] = {}
 
 
@@ -2177,18 +2426,51 @@ def _best_members_by_platform(members: List[Dict[str, Any]]) -> Dict[str, Dict[s
     return best
 
 
-def cross_verdict(topic: str, members: List[Dict[str, Any]], times: Dict[str, str]) -> str:
-    """One-sentence resonance conclusion for a cross-platform cluster."""
+def _verdict_platform(slug: str, lang: Any = None) -> str:
+    """Platform name for prose: 'Weibo' for CJK platforms, display name for global ones."""
+    if _lang_full(lang) == "en":
+        return PLATFORM_NAMES.get(slug, slug)
+    # zh prose keeps the human display name (B站 / 微博)
+    return PLATFORM_NAMES.get(slug, slug)
+
+
+def cross_verdict(topic: str, members: List[Dict[str, Any]], times: Dict[str, str],
+                  lang: Any = None) -> str:
+    """Language wrapper around the core verdict (see ``_cross_verdict_core``)."""
+    if lang is None and _lang_full(None) == "en":
+        return _cross_verdict_core(topic, members, times, "en")
+    return _cross_verdict_core(topic, members, times, lang)
+
+
+def _cross_verdict_core(topic: str, members: List[Dict[str, Any]], times: Dict[str, str],
+                        lang: Any = None) -> str:
+    """One-sentence resonance conclusion for a cross-platform cluster.
+
+    Timestamps are embedded into snapshots at collection time, so when two
+    platforms are collected in the same fetch round they share (almost) the same
+    timestamp. Only a gap of >= 10 minutes is described as diffusion; otherwise
+    the cluster is reported as "simultaneously on the boards in the same round".
+    """
     best = _best_members_by_platform(members)
     # Sort chronologically when timestamps parse; platforms without time come last.
     slugs = sorted(best.keys(), key=lambda s: (0 if times.get(s) and _parse_iso(times.get(s)) else 1,
                                                _iso_ts(times.get(s))))
     first, last = slugs[0], slugs[-1]
     m_first, m_last = best[first], best[last]
+    t0, t1 = _parse_iso(times.get(first)), _parse_iso(times.get(last))
+    if _lang_full(lang) == "en":
+        names_preview = ", ".join(f"{platform_name(s, 'en')} #{best[s].get('rank')}" for s in slugs[:4])
+        if len(slugs) > 4:
+            names_preview += f" +{len(slugs) - 4} more"
+        if t0 and t1 and (t1 - t0).total_seconds() >= 600:
+            span = _fmt_span(int(round((t1 - t0).total_seconds() / 60)), "en")
+            return (f"\"{topic}\" resonates on {len(slugs)} platforms: first seen on "
+                    f"{platform_name(first, 'en')} #{m_first.get('rank')} ({_short_time(times.get(first))}), "
+                    f"then spread over {span} to {platform_name(last, 'en')} #{m_last.get('rank')}")
+        return f"\"{topic}\" is trending on {len(slugs)} platforms at the same time ({names_preview}) — a cross-platform topic"
     names_preview = "、".join(f"{best[s]['name']} #{best[s].get('rank')}" for s in slugs[:4])
     if len(slugs) > 4:
         names_preview += f" 等 {len(slugs)} 个平台"
-    t0, t1 = _parse_iso(times.get(first)), _parse_iso(times.get(last))
     if t0 and t1 and (t1 - t0).total_seconds() >= 600:
         span = _fmt_span(int(round((t1 - t0).total_seconds() / 60)))
         return (f"{topic} 在 {len(slugs)} 个平台共振：最早在 {m_first['name']} #{m_first.get('rank')} "
@@ -2196,11 +2478,20 @@ def cross_verdict(topic: str, members: List[Dict[str, Any]], times: Dict[str, st
     return f"{topic} 在 {len(slugs)} 个平台同步上榜（{names_preview}），属跨平台共振热点"
 
 
-def diffusion_verdict(c: Dict[str, Any]) -> str:
+def diffusion_verdict(c: Dict[str, Any], lang: Any = None) -> str:
     order = c.get("order") or []
     if not order:
         return ""
     first, last = order[0], order[-1]
+    if _lang_full(lang) == "en":
+        n = c.get("platform_count")
+        if c.get("span_minutes") and c["span_minutes"] >= 1 and len(order) >= 2:
+            return (f"Started on {platform_name(first['platform'], 'en')} #{first.get('rank')} "
+                    f"({_short_time(first.get('first_seen'))}), reached "
+                    f"{platform_name(last['platform'], 'en')} #{last.get('rank')} "
+                    f"{_fmt_span(c['span_minutes'], 'en')} later — {n} platforms in total")
+        return (f"On {n} platforms within the same time window, starting on "
+                f"{platform_name(first['platform'], 'en')} #{first.get('rank')}")
     if c.get("span_minutes") and c["span_minutes"] >= 1 and len(order) >= 2:
         return (f"扩散起点为 {first['name']} #{first.get('rank')}（{_short_time(first.get('first_seen'))}），"
                 f"{_fmt_span(c['span_minutes'])} 后到达 {last['name']} #{last.get('rank')}，共 {c.get('platform_count')} 个平台")
@@ -2215,6 +2506,65 @@ def _iso_ts(text: Any) -> float:
 def _item_tags(it: Dict[str, Any]) -> List[str]:
     tags = it.get("tags")
     return list(tags) if isinstance(tags, list) else classify_tags(it.get("title"))
+
+
+def _item_tags_ordered(it: Dict[str, Any], lang: Any = None) -> List[str]:
+    """Display order of an item's tags: Chinese order (rule order) for zh, English order for en."""
+    tags = _item_tags(it)
+    if _lang_full(lang) == "en":
+        order = {name: idx for idx, name in enumerate(TAG_NAMES_EN)}
+        return sorted(tags, key=lambda t: order.get(_tag_name_zh(t, "en"), 99))
+    return list(tags)
+
+
+def platform_name(slug: str, lang: Any = None) -> str:
+    """Platform display name: 'B站' in Chinese, 'Bilibili' in English."""
+    en = PLATFORM_EN.get(slug)
+    return en if (_lang_full(lang) == "en" and en) else PLATFORM_NAMES.get(slug, slug)
+
+
+PLATFORM_EN: Dict[str, str] = {
+    "bilibili": "Bilibili",
+    "douyin": "Douyin",
+    "weibo": "Weibo",
+    "zhihu": "Zhihu",
+    "xiaohongshu": "Xiaohongshu (RedNote)",
+    "kuaishou": "Kuaishou",
+    "wechat": "WeChat",
+    "x": "X",
+    "tiktok": "TikTok",
+    "youtube": "YouTube",
+    "reddit": "Reddit",
+    "threads": "Threads",
+}
+PLATFORM_NOTES_EN: Dict[str, str] = {
+    "bilibili": "popular video ranking",
+    "douyin": "overall hot list (includes pinned slots)",
+    "weibo": "overall hot-search list",
+    "zhihu": "hot list, 30 entries",
+    "xiaohongshu": "RedNote trends (server-rendered state)",
+    "kuaishou": "vision hot rank",
+    "wechat": "curated article feed (not a strict hot list)",
+    "x": "FxTwitter trends (US) — getdaytrends by region",
+    "tiktok": "TikWM feed/list (frequently blocked with 403 — use a proxy)",
+    "youtube": "official API (YOUTUBE_API_KEY); the public trending page is retired",
+    "reddit": "official OAuth preferred; public hot.json is often 403/429",
+    "threads": "official trending_topics only — needs THREADS_ACCESS_TOKEN",
+}
+PLATFORM_DESCRIPTIONS_EN: Dict[str, str] = {
+    "bilibili": "Popular videos in China",
+    "douyin": "Douyin hot search",
+    "weibo": "Weibo hot search",
+    "zhihu": "Zhihu hot list",
+    "xiaohongshu": "Xiaohongshu (RedNote) topics",
+    "kuaishou": "Kuaishou hot search",
+    "wechat": "WeChat curated articles",
+    "x": "X (Twitter) trends by region",
+    "tiktok": "TikTok trends",
+    "youtube": "YouTube trending videos",
+    "reddit": "Reddit r/all hot posts",
+    "threads": "Threads trending topics",
+}
 
 
 def collect_watch_items(platforms: List[Dict[str, Any]], keywords: List[str]) -> List[Dict[str, Any]]:
@@ -2239,13 +2589,21 @@ def collect_watch_items(platforms: List[Dict[str, Any]], keywords: List[str]) ->
 
 def build_alerts(data: Dict[str, Any]) -> List[Dict[str, str]]:
     """Sentinel alerts: platform coverage, abnormal list churn, heat/rank surges."""
+    en = _lang_full(None) == "en"
+
+    def pn(slug: str, fallback: str) -> str:
+        return platform_name(slug, "en") if en else fallback
+
     alerts: List[Dict[str, str]] = []
     s = data["summary"]
     missing = data.get("missing") or []
     if missing:
-        names = "、".join(m["name"] for m in missing)
-        alerts.append({"level": "info", "kind": "missing_platforms",
-                       "text": f"未覆盖 {len(missing)} 个平台（{names}），可用 doctor --live 查看原因"})
+        names = (", " if en else "、").join(pn(m["platform"], m["name"]) for m in missing)
+        if en:
+            text = f"{len(missing)} platform(s) not covered ({names}) — run doctor --live to see why"
+        else:
+            text = f"未覆盖 {len(missing)} 个平台（{names}），可用 doctor --live 查看原因"
+        alerts.append({"level": "info", "kind": "missing_platforms", "text": text})
     ok_changes = [r for r in (data.get("changes") or []) if r.get("status") == "ok"]
     compared_total = 0
     new_total = 0
@@ -2259,26 +2617,40 @@ def build_alerts(data: Dict[str, Any]) -> List[Dict[str, str]]:
         compared_total += compared
         new_total += n_new
         if compared >= 3 and n_new / compared >= 0.8:
-            high_platforms.append(f"{r['name']}（新 {n_new}/{compared}）")
+            nm = pn(r["platform"], r["name"])
+            high_platforms.append(f"{nm} (new {n_new}/{compared})" if en else f"{r['name']}（新 {n_new}/{compared}）")
     if compared_total >= 20 and new_total / compared_total >= 0.5:
         pct = round(new_total / compared_total * 100, 1)
-        extra = f"；换榜率 ≥80% 的平台：{'、'.join(high_platforms[:5])}" if high_platforms else ""
-        alerts.append({"level": "warn", "kind": "churn_high",
-                       "text": f"榜单剧烈换血：全站新上榜 {new_total}/{compared_total}（{pct}%）{extra}"})
+        if en:
+            extra = f"; platforms with >=80% churn: {', '.join(high_platforms[:5])}" if high_platforms else ""
+            text = f"High list churn: {new_total}/{compared_total} new entries site-wide ({pct}%){extra}"
+        else:
+            extra = f"；换榜率 ≥80% 的平台：{'、'.join(high_platforms[:5])}" if high_platforms else ""
+            text = f"榜单剧烈换血：全站新上榜 {new_total}/{compared_total}（{pct}%）{extra}"
+        alerts.append({"level": "warn", "kind": "churn_high", "text": text})
     elif high_platforms:
-        alerts.append({"level": "info", "kind": "churn_platform",
-                       "text": f"部分平台换榜率偏高：{'、'.join(high_platforms[:5])}"})
+        joined = ", ".join(high_platforms[:5]) if en else "、".join(high_platforms[:5])
+        text = (f"High churn on some platforms: {joined}" if en
+                else f"部分平台换榜率偏高：{joined}")
+        alerts.append({"level": "info", "kind": "churn_platform", "text": text})
 
     surges = []
     for r in data.get("trend", {}).get("platforms", []):
         for p in r.get("rising") or []:
             if p.get("basis") == "heat" and (p.get("heat_growth_pct") or 0) >= 100:
-                surges.append((p.get("heat_growth_pct") or 0, r["name"], p))
+                surges.append((p.get("heat_growth_pct") or 0, pn(r["platform"], r["name"]), p))
     surges.sort(key=lambda x: -x[0])
     if surges:
-        parts = [f"{name}「{p['title']}」热度 +{p['heat_growth_pct']}%（{_fmt_span(p.get('span_minutes'))}）"
-                 for _pct, name, p in surges[:3]]
-        alerts.append({"level": "warn", "kind": "heat_surge", "text": "热度翻倍：" + "；".join(parts)})
+        if en:
+            parts = [f"{name} \u201c{p['title']}\u201d heat +{p['heat_growth_pct']}% "
+                     f"({_fmt_span(p.get('span_minutes'), 'en')})"
+                     for _pct, name, p in surges[:3]]
+            alerts.append({"level": "warn", "kind": "heat_surge",
+                           "text": "Heat more than doubled: " + "; ".join(parts)})
+        else:
+            parts = [f"{name}「{p['title']}」热度 +{p['heat_growth_pct']}%（{_fmt_span(p.get('span_minutes'))}）"
+                     for _pct, name, p in surges[:3]]
+            alerts.append({"level": "warn", "kind": "heat_surge", "text": "热度翻倍：" + "；".join(parts)})
     return alerts
 
 
@@ -2350,6 +2722,7 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
         latest_results.append(snap)
     if not latest_results:
         raise ValueError(f"no snapshots found for {date_display} under {root}")
+    latest_by_slug = {r["platform"]: r for r in latest_results}
 
     for r in latest_results:
         history = _item_rank_history(root, r["platform"], date_key)
@@ -2363,14 +2736,44 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
     times_map = {r["platform"]: str(r.get("snapshot_at") or "") for r in latest_results}
     cross = cluster_topics(latest_results)
     for c in cross:
-        c["verdict"] = cross_verdict(c["topic"], c["members"], times_map)
+        c["verdict"] = _cross_verdict_core(c["topic"], c["members"], times_map, "zh")
+        c["verdict_en"] = _cross_verdict_core(c["topic"], c["members"], times_map, "en")
     changes = diff_snapshots(directory, slugs, compare_to="prev", as_of=date_key)
     trend = trend_snapshots(directory, slugs, window=20, as_of=date_key, top=top)
     diffusion_rows = trend["diffusion"]
     for c in diffusion_rows:
-        c["verdict"] = diffusion_verdict(c)
+        c["verdict"] = diffusion_verdict(c, "zh")
+        c["verdict_en"] = diffusion_verdict(c, "en")
     change_rows = changes["platforms"]
     ok_changes = [r for r in change_rows if r["status"] == "ok"]
+    # First-collection baseline: platforms that only have today's snapshot cannot be
+    # diffed or trended yet. Surface that explicitly so UIs can show a friendly
+    # "baseline collected, compare again after the next round" hint instead of a wall of zeros.
+    has_older = {}
+    for slug in slugs:
+        files = _snapshot_files(os.path.join(root, slug))
+        if date_key:
+            files = [f for f in files if f[:8] <= date_key]
+        # Only snapshots strictly older than today's newest one count as history.
+        today_files = [f for f in files if f[:8] == date_key]
+        latest_name = today_files[-1] if today_files else None
+        older = [f for f in files if not latest_name or f < latest_name]
+        has_older[slug] = bool(older)
+    first_baseline = sorted({s for s in slugs if s in latest_by_slug and not has_older[s]})
+    baseline_names_zh = [platform_name(m, "zh") for m in first_baseline]
+    baseline_names_en = [platform_name(m, "en") for m in first_baseline]
+    baseline_hint_zh = (
+        f"已为 {len(first_baseline)} 个平台完成首轮基线采集（{'、'.join(baseline_names_zh)}），"
+        "下一轮采集后这里会自动出现换榜与趋势。"
+        if first_baseline else ""
+    )
+    baseline_hint_en = (
+        f"Baseline collected for {len(first_baseline)} platform(s) "
+        f"({', '.join(baseline_names_en)}). Changes and trends appear after the next round."
+        if first_baseline else ""
+    )
+    baseline_hint = baseline_hint_en if _lang_full(None) == "en" else baseline_hint_zh
+    baseline_hint_alt = baseline_hint_en if _lang_full(None) != "en" else baseline_hint_zh
     summary = {
         "platforms_total": len(slugs),
         "platforms_included": len(latest_results),
@@ -2384,9 +2787,11 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
         "rising_items": trend["summary"]["rising_items"],
         "diffusion_topics": trend["summary"]["diffusion_topics"],
     }
+    default_title = (f"Daily Hot Topics Brief · {date_display}" if _lang_full(None) == "en"
+                     else f"每日热点简报 · {date_display}")
     result_data = {
         "generated_at": now_iso(),
-        "title": title or f"每日热点简报 · {date_display}",
+        "title": title or default_title,
         "date": date_display,
         "data_at": data_at,
         "dir": root,
@@ -2396,6 +2801,14 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
         "missing": missing,
         "cross_platform": cross,
         "changes": change_rows,
+        "baseline": {
+            "platforms": list(first_baseline),
+            "names": baseline_names_en,
+            "hint": baseline_hint,
+            "hint_alt": baseline_hint_alt,
+            "hint_zh": baseline_hint_zh,
+            "hint_en": baseline_hint_en,
+        },
         "trend": {"platforms": trend["platforms"], "diffusion": diffusion_rows},
         "platforms": latest_results,
     }
@@ -2404,6 +2817,9 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
 
 
 def render_brief_md(data: Dict[str, Any]) -> str:
+    if _lang_full(None) == "en":
+        with _LangScope("en"):
+            return _render_brief_md_en(data)
     s = data["summary"]
     top = data.get("top") or 0
     lines = [
@@ -2567,10 +2983,200 @@ def render_brief_md(data: Dict[str, Any]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+
+def _render_brief_md_en(data: Dict[str, Any]) -> str:
+    """English Markdown brief (same structure as the Chinese renderer)."""
+    s = data["summary"]
+    top = data.get("top") or 0
+
+    def pn(slug: str, fallback: str) -> str:
+        return platform_name(slug, "en") or fallback
+
+    lines = [
+        f"# {data['title']}",
+        "",
+        f"- Date: {data['date']} | Generated: {data['generated_at']} | Snapshot dir: `{data['dir']}`",
+        f"- Coverage: {s['platforms_included']}/{s['platforms_total']} platforms | {s['items_total']} items"
+        f" | {s['cross_platform_topics']} cross-platform topics | {s['new_items']} new"
+        f" | {s['dropped_items']} dropped | {s['moved_items']} moved"
+        f" | {s['persistent_items']} persistent | {s['rising_items']} rising"
+        f" | {s['diffusion_topics']} diffusion topics",
+        "",
+    ]
+    baseline = data.get("baseline") or {}
+    if baseline.get("hint"):
+        lines += [f"> {baseline['hint']}", ""]
+    watch_keywords = data.get("watch") or []
+    if watch_keywords:
+        lines += ["## Watchlist (keyword hits)", "",
+                  "- Keywords: " + ", ".join(watch_keywords), ""]
+        hits = collect_watch_items(data.get("platforms") or [], watch_keywords)
+        if hits:
+            for h in hits[:20]:
+                matched_str = ", ".join(h["matched"])
+                line = (f"- **{pn(h['platform'], h['name'])}** #{h['rank']} {h['title']} "
+                        f"(matched: {matched_str})")
+                if h.get("heat_label"):
+                    line += f" [{h['heat_label']}]"
+                if h.get("url"):
+                    line += f" <{h['url']}>"
+                lines.append(line)
+        else:
+            lines.append("- No items on today's lists matched the watchlist.")
+        lines.append("")
+    alerts = data.get("alerts") or []
+    if alerts:
+        lines += ["## Data sentinel", ""]
+        for a in alerts:
+            label = "warn" if a.get("level") == "warn" else "info"
+            lines.append(f"- [{label}] {a.get('text')}")
+        lines.append("")
+    lines += ["## 1. Cross-platform topics", ""]
+    cross = data["cross_platform"][:top] if top else data["cross_platform"]
+    if cross:
+        for idx, c in enumerate(cross, 1):
+            best: Dict[str, Dict[str, Any]] = {}
+            for m in c["members"]:
+                best.setdefault(m["platform"], m)
+            tags = ", ".join(f"{pn(m['platform'], m['name'])} #{m['rank']}" for m in best.values())
+            lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} platforms: {tags}")
+            if c.get("verdict"):
+                lines.append(f"   - Verdict: {c['verdict']}")
+            for m in c["members"]:
+                line = f"   - {pn(m['platform'], m['name'])} #{m['rank']}: {m['title']}"
+                if m.get("heat_label"):
+                    line += f" ({m['heat_label']})"
+                if m.get("url"):
+                    line += f" <{m['url']}>"
+                lines.append(line)
+    else:
+        lines.append("- No topic appeared on 2+ platforms in the snapshot for this date.")
+
+    lines += ["", "## 2. New entries & rank changes (vs. each platform's previous snapshot)", ""]
+    any_change = False
+    for r in data["changes"]:
+        if r["status"] != "ok" or not (r["new"] or r["dropped"] or r["moved"]):
+            continue
+        any_change = True
+        lines.append(
+            f"- **{pn(r['platform'], r['name'])}** `{r['platform']}`: {len(r['new'])} new"
+            f" | {len(r['dropped'])} dropped | {len(r['moved'])} moved"
+        )
+        if r.get("truncated"):
+            lines.append(f"  - Note: {_depth_note_en(r)}")
+        for it in r["new"]:
+            line = f"  - new #{it['rank']} {it['title']}"
+            if it.get("url"):
+                line += f" <{it['url']}>"
+            lines.append(line)
+        for it in r["dropped"]:
+            line = f"  - dropped (was #{it['prev_rank']}) {it['title']}"
+            if it.get("url"):
+                line += f" <{it['url']}>"
+            lines.append(line)
+        moved = r["moved"][:top] if top else r["moved"]
+        for it in moved:
+            arrow = "↑" if it["delta"] > 0 else "↓"
+            lines.append(f"  - {arrow}{abs(it['delta'])} #{it['prev_rank']} → #{it['rank']} {it['title']}")
+    if not any_change:
+        baseline_rows = data.get("baseline") or {}
+        if baseline_rows.get("platforms"):
+            lines.append(f"- {baseline_rows.get('hint') or 'Baseline collected — compare again after the next round.'}")
+        else:
+            lines.append("- No changes vs. the previous snapshot, or only one snapshot exists (no comparison baseline yet).")
+
+    lines += ["", "## 3. Trend highlights", "", "### Cross-platform diffusion order", ""]
+    diffusion = data["trend"]["diffusion"][:top] if top else data["trend"]["diffusion"]
+    if diffusion:
+        for idx, c in enumerate(diffusion, 1):
+            chain = " → ".join(f"{pn(o['platform'], o['name'])} ({_short_time(o['first_seen'])})" for o in c["order"])
+            lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} platforms, span {_fmt_span(c['span_minutes'], 'en')}: {chain}")
+            if c.get("verdict"):
+                lines.append(f"   - Verdict: {c['verdict']}")
+    else:
+        lines.append("- No cross-platform diffusion topics in the window.")
+
+    lines += ["", "### Persistent entries", ""]
+    persistent_lines: List[Tuple[int, str, Dict[str, Any]]] = []
+    for r in data["trend"]["platforms"]:
+        for p in r.get("persistent") or []:
+            persistent_lines.append((p["streak"], pn(r["platform"], r["name"]), p))
+    persistent_lines.sort(key=lambda x: (-x[0], x[2].get("rank") if isinstance(x[2].get("rank"), int) else 999))
+    if persistent_lines:
+        shown = persistent_lines[:top] if top else persistent_lines
+        for streak, pname, p in shown:
+            lines.append(
+                f"- **{pname}** #{p['rank']} {p['title']} — no. {p['streak']} consecutive snapshot(s)"
+                f" ({p['appearances']}/{p['snapshots_total']} snapshots)"
+            )
+    else:
+        lines.append("- No persistent entries yet (at least 2 snapshots are needed).")
+
+    lines += ["", "### Heat growth", ""]
+    rising_lines: List[Tuple[int, float, int, str, Dict[str, Any]]] = []
+    for r in data["trend"]["platforms"]:
+        for p in r.get("rising") or []:
+            rising_lines.append((0 if p["basis"] == "heat" else 1,
+                                 p.get("heat_growth_pct") or 0.0,
+                                 p.get("rank_delta") or 0, pn(r["platform"], r["name"]), p))
+    rising_lines.sort(key=lambda x: (x[0], -x[1], -x[2]))
+    if rising_lines:
+        shown = rising_lines[:top] if top else rising_lines
+        for basis, _pct, _delta, pname, p in shown:
+            if p["basis"] == "heat":
+                lines.append(
+                    f"- **{pname}** {p['title']} — heat +{p['heat_growth_pct']}%"
+                    f" ({_fmt_num(p['first_heat'])} → {_fmt_num(p['heat'])})"
+                )
+            else:
+                lines.append(
+                    f"- **{pname}** {p['title']} — rank ↑{p['rank_delta']}"
+                    f" (#{p['first_rank']} → #{p['rank']}, no heat value)"
+                )
+    else:
+        lines.append("- No rising entries yet.")
+
+    lines += ["", f"## 4. Top {top} per platform", ""]
+    for r in data["platforms"]:
+        lines.append(f"### {pn(r['platform'], r['name'])} `{r['platform']}` ({_short_time(r.get('snapshot_at'))})")
+        items = r.get("items") or []
+        for it in (items[:top] if top else items):
+            heat = it.get("heat_label") or (f"heat {it['heat']}" if it.get("heat") is not None else "")
+            line = f"{it['rank']}. {it['title']}"
+            if heat:
+                line += f" — {heat}"
+            if it.get("url"):
+                line += f" <{it['url']}>"
+            lines.append(line)
+        lines.append("")
+
+    lines.append("## 5. Data notes")
+    if data["missing"]:
+        if (data.get("baseline") or {}).get("platforms"):
+            base_names = [pn(m["platform"], m["name"]) for m in data["missing"]
+                          if m["platform"] in (data.get("baseline") or {}).get("platforms", [])]
+            other = [m for m in data["missing"]
+                     if m["platform"] not in (data.get("baseline") or {}).get("platforms", [])]
+            if base_names:
+                lines.append("- Baseline only (first snapshot today): " + ", ".join(base_names))
+            if other:
+                lines.append("- No snapshot today: " + ", ".join(f"{pn(m['platform'], m['name'])} ({m['platform']})" for m in other))
+        else:
+            lines.append("- No snapshot today: " + ", ".join(f"{pn(m['platform'], m['name'])} ({m['platform']})" for m in data["missing"]))
+    lines.append("- Heat values use each platform's own scale (heat / views / searches / none) and are not comparable across platforms.")
+    lines.append("- New/dropped entries are compared at the shared rank depth of both snapshots, so list-length changes are not mistaken for rank moves.")
+    lines.append("- Cross-platform clustering, diffusion order and trends are heuristics — verify titles and links before citing.")
+    return "\n".join(lines).strip() + "\n"
+
+
 _BRIEF_CSS = """
 :root{--bg:#f6f7f9;--card:#ffffff;--fg:#1c1f23;--muted:#5f6b7a;--line:#e4e7ec;--accent:#2563eb;--accent-soft:#eaf1ff;--warn:#b45309;--warn-soft:#fff4e0;--ok:#047857;--ok-soft:#e6f6ef;--chip:#f1f3f5}
 @media (prefers-color-scheme: dark){:root{--bg:#0f1216;--card:#171b21;--fg:#e6e9ee;--muted:#98a2b3;--line:#2a3038;--accent:#6ea8ff;--accent-soft:#1b2a44;--warn:#f5b45c;--warn-soft:#33270f;--ok:#5fd3a0;--ok-soft:#113326;--chip:#20262e}}
 *{box-sizing:border-box}
+html[data-lang="zh"] .i-en,html[data-lang="en"] .i-zh{display:none!important}
+.head-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.lang-toggle{flex:none;font:inherit;font-size:12px;font-weight:600;line-height:1;padding:6px 12px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--muted);cursor:pointer}
+.lang-toggle:hover{border-color:var(--accent);color:var(--accent)}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
@@ -2691,6 +3297,7 @@ ul.watch-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
 .note-btn.has-note{background:var(--warn-soft);color:var(--warn);border-color:var(--warn)}
 .note-box{flex-basis:100%;margin:4px 0 2px}
 .note-box textarea{width:100%;font:inherit;font-size:12.5px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:5px 8px}
+.baseline{background:var(--accent-soft);border:1px solid var(--accent);color:var(--fg);border-radius:12px;padding:10px 14px;font-size:13px;line-height:1.6;margin:0 0 12px}
 """
 
 _ARCHIVE_CSS = """
@@ -2827,6 +3434,85 @@ _BRIEF_JS = r"""
     try { storage.setItem(key, JSON.stringify(value)); } catch (e) {}
   }
 
+  // ---- Language (zh / en; DOM carries both, CSS shows the active one) ----
+  var LANG = document.documentElement.getAttribute("data-lang") === "en" ? "en" : "zh";
+  var LANG_KEY = "social-hot:lang:v1";
+  var L_zh = {
+    shownTotal: function (n, t) { return "显示 " + n + " / " + t + " 条"; },
+    noteBtn: "批注", noteAria: function (t) { return "为「" + t + "」添加批注"; },
+    notePlaceholder: "记录判断或后续跟进…（自动保存在本机浏览器）",
+    noteTitle: "# 热点批注 · ", noteKick: "  - 批注：", noteRec: "  - 记录时间：",
+    noteFrom: "（", noteNone: "暂无本日批注。",
+    rmKw: function (k) { return "移除关注词 " + k; },
+    hits: function (n, c) { return "命中 " + n + " 条 · 关注词 " + c + " 个"; },
+    noKw: "未设置关注词（可输入自定义词或点选下方预设）",
+    typeHint: "输入关注词或点击预设词包，多平台命中结果会集中显示在这里。",
+    noHits: "当前关注词未命中今日榜单。",
+    more: function (n, cap) { return "共命中 " + n + " 条，显示前 " + cap + " 条（按命中关键词数与排名排序）。"; },
+    staleAge: function (h) { return h >= 24 ? (Math.floor(h / 24) + " 天 " + (h % 24) + " 小时") : (h + " 小时"); }
+  };
+  var L_en = {
+    shownTotal: function (n, t) { return "Showing " + n + " of " + t; },
+    noteBtn: "Note", noteAria: function (t) { return "Add a note for \u201c" + t + "\u201d"; },
+    notePlaceholder: "Write a judgement or follow-up\u2026 (saved in this browser only)",
+    noteTitle: "# Hot Topic Notes \u00b7 ", noteKick: "  - Note: ", noteRec: "  - Recorded: ",
+    noteFrom: " (", noteNone: "No notes for this date yet.",
+    rmKw: function (k) { return "Remove keyword " + k; },
+    hits: function (n, c) { return n + " hits \u00b7 " + c + " keyword" + (c === 1 ? "" : "s"); },
+    noKw: "No watch keywords yet (type one or pick a preset below)",
+    typeHint: "Type a keyword or click a preset pack \u2014 matching items across platforms appear here.",
+    noHits: "No items on today's lists match the watchlist yet.",
+    more: function (n, cap) { return n + " hits in total, showing the top " + cap + " (sorted by matched keywords, then rank)."; },
+    staleAge: function (h) { return h >= 24 ? (Math.floor(h / 24) + " d " + (h % 24) + " h") : (h + " h"); }
+  };
+  var L = LANG === "en" ? L_en : L_zh;
+  function syncNoteBtns() {
+    var btns = document.querySelectorAll(".note-btn");
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      b.textContent = L.noteBtn;
+      var h = b.getAttribute("data-note-host") || "";
+      if (h) b.setAttribute("aria-label", L.noteAria(h));
+    }
+    var tas = document.querySelectorAll(".note-box textarea");
+    for (var j = 0; j < tas.length; j++) tas[j].placeholder = L.notePlaceholder;
+  }
+  function syncSparkTitles() {
+    var sparks = document.querySelectorAll("svg.spark title");
+    var prefix = LANG === "en" ? "Rank trend: " : "排名轨迹：";
+    for (var i = 0; i < sparks.length; i++) {
+      var parts = (sparks[i].textContent || "").split(" | ");
+      var label = (parts[0] || "").replace("排名轨迹：", "");
+      sparks[i].textContent = prefix + label;
+    }
+  }
+  function syncLangBtn() {
+    var b = document.getElementById("lang-toggle");
+    if (!b) return;
+    b.textContent = LANG === "en" ? "中文" : "EN";
+    b.setAttribute("aria-label", LANG === "en" ? "切换到中文 / Switch to Chinese" : "Switch to English / 切换到英文");
+    b.setAttribute("aria-pressed", LANG === "en" ? "true" : "false");
+  }
+  function syncLangAttrs() {
+    var picked = document.querySelectorAll("[data-zh][data-en]");
+    for (var p = 0; p < picked.length; p++) {
+      var v = LANG === "en" ? picked[p].getAttribute("data-en") : picked[p].getAttribute("data-zh");
+      if (v != null) picked[p].textContent = v;
+    }
+  }
+  function setLang(lang) {
+    LANG = lang === "en" ? "en" : "zh";
+    L = LANG === "en" ? L_en : L_zh;
+    document.documentElement.setAttribute("data-lang", LANG);
+    try { localStorage.setItem(LANG_KEY, LANG); } catch (e) {}
+    syncLangBtn();
+    syncLangAttrs();
+    syncNoteBtns();
+    syncSparkTitles();
+    renderWatch();
+    applyFilters();
+  }
+
   var state = loadJSON(sessionStorage, KEY, {}) || {};
   var activeTags = Object.prototype.toString.call(state.t) === "[object Array]" ? state.t : [];
   var onlyNotes = !!state.n;
@@ -2896,7 +3582,7 @@ _BRIEF_JS = r"""
       if (!any) { for (var m = 0; m < its.length; m++) its[m].hidden = true; }
       if (grp.tagName === "DETAILS") grp.open = any && (active || grp.getAttribute("data-open") === "1");
     }
-    if (countEl) countEl.textContent = active ? ("显示 " + shown + " / " + total + " 条") : "";
+    if (countEl) countEl.textContent = active ? L.shownTotal(shown, total) : "";
     if (emptyEl) emptyEl.hidden = shown !== 0;
   }
 
@@ -2955,18 +3641,18 @@ _BRIEF_JS = r"""
   function saveNotes() { saveJSON(localStorage, NOTES_KEY, notes); }
 
   function exportNotes() {
-    var lines = ["# 热点批注 · " + DATE, ""];
+    var lines = [L.noteTitle + DATE, ""];
     var count = 0;
     var keys = Object.keys(notes).sort();
     for (var i = 0; i < keys.length; i++) {
       var rec = notes[keys[i]];
       if (!rec || rec.date !== DATE || !String(rec.t || "").trim()) continue;
       count++;
-      lines.push("- " + (rec.title || keys[i]) + (rec.platform ? "（" + rec.platform + "）" : ""));
-      lines.push("  - 批注：" + String(rec.t).trim().replace(/\n+/g, " / "));
-      lines.push("  - 记录时间：" + (rec.ts || ""));
+      lines.push("- " + (rec.title || keys[i]) + (rec.platform ? L.noteFrom + rec.platform + ")" : ""));
+      lines.push(L.noteKick + String(rec.t).trim().replace(/\n+/g, " / "));
+      lines.push(L.noteRec + (rec.ts || ""));
     }
-    if (!count) { lines.push("暂无本日批注。"); }
+    if (!count) { lines.push(L.noteNone); }
     lines.push("");
     try {
       var blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
@@ -2993,14 +3679,15 @@ _BRIEF_JS = r"""
       var btn = document.createElement("button");
       btn.type = "button";
       btn.className = "note-btn" + (String(rec.t || "").trim() ? " has-note" : "");
-      btn.textContent = "批注";
-      btn.setAttribute("aria-label", "为「" + String(el.getAttribute("data-search") || "").slice(0, 30) + "」添加批注");
+      btn.textContent = L.noteBtn;
+      btn.setAttribute("data-note-host", String(el.getAttribute("data-search") || "").slice(0, 30));
+      btn.setAttribute("aria-label", L.noteAria(btn.getAttribute("data-note-host")));
       var box = document.createElement("div");
       box.className = "note-box";
       box.hidden = true;
       var ta = document.createElement("textarea");
       ta.rows = 2;
-      ta.placeholder = "记录判断或后续跟进…（自动保存在本机浏览器）";
+      ta.placeholder = L.notePlaceholder;
       ta.value = rec.t || "";
       ta.addEventListener("input", function () {
         var prev = notes[key] || {};
@@ -3067,7 +3754,7 @@ _BRIEF_JS = r"""
         x.type = "button";
         x.className = "kw-x";
         x.textContent = "×";
-        x.setAttribute("aria-label", "移除关注词 " + kw);
+        x.setAttribute("aria-label", L.rmKw(kw));
         x.addEventListener("click", function () {
           watchKws = watchKws.filter(function (k) { return k !== kw; });
           saveJSON(localStorage, WATCH_KEY, watchKws);
@@ -3105,20 +3792,20 @@ _BRIEF_JS = r"""
     resultsEl.textContent = "";
     if (countLabel) {
       countLabel.textContent = watchKws.length
-        ? ("命中 " + hits.length + " 条 · 关注词 " + watchKws.length + " 个")
-        : "未设置关注词（可输入自定义词或点选下方预设）";
+        ? L.hits(hits.length, watchKws.length)
+        : L.noKw;
     }
     if (!watchKws.length) {
       var p = document.createElement("p");
       p.className = "empty";
-      p.textContent = "输入关注词或点击预设词包，多平台命中结果会集中显示在这里。";
+      p.textContent = L.typeHint;
       resultsEl.appendChild(p);
       return;
     }
     if (!hits.length) {
       var p0 = document.createElement("p");
       p0.className = "empty";
-      p0.textContent = "当前关注词未命中今日榜单。";
+      p0.textContent = L.noHits;
       resultsEl.appendChild(p0);
       return;
     }
@@ -3170,7 +3857,8 @@ _BRIEF_JS = r"""
       for (var tIdx = 0; tIdx < tags.length; tIdx++) {
         var tg = document.createElement("span");
         tg.className = "w-tags";
-        tg.textContent = tags[tIdx];
+        var pair = tags[tIdx];
+        tg.textContent = (pair && pair.length === 2) ? (LANG === "en" ? pair[1] : pair[0]) : tags[tIdx];
         row.appendChild(tg);
       }
       ul.appendChild(row);
@@ -3179,7 +3867,7 @@ _BRIEF_JS = r"""
     if (hits.length > cap) {
       var more = document.createElement("p");
       more.className = "note";
-      more.textContent = "共命中 " + hits.length + " 条，显示前 " + cap + " 条（按命中关键词数与排名排序）。";
+      more.textContent = L.more(hits.length, cap);
       resultsEl.appendChild(more);
     }
     saveJSON(localStorage, WATCH_KEY, watchKws);
@@ -3258,6 +3946,16 @@ _BRIEF_JS = r"""
     }
   });
 
+  // Language toggle button + persisted preference
+  var langBtn = document.getElementById("lang-toggle");
+  if (langBtn) {
+    langBtn.addEventListener("click", function () { setLang(LANG === "en" ? "zh" : "en"); });
+  }
+  var savedLang = null;
+  try { savedLang = localStorage.getItem(LANG_KEY); } catch (e) {}
+  if (savedLang === "zh" || savedLang === "en") setLang(savedLang);
+  else syncLangBtn();
+
   var staleEl = document.getElementById("stale");
   var staleAge = document.getElementById("stale-age");
   if (staleEl && !IS_ARCHIVE && STALE_HOURS > 0) {
@@ -3265,8 +3963,10 @@ _BRIEF_JS = r"""
     var ageH = isNaN(genMs) ? 0 : (Date.now() - genMs) / 3600000;
     if (ageH > STALE_HOURS) {
       var hrs = Math.floor(ageH);
-      var label = hrs >= 24 ? (Math.floor(hrs / 24) + " 天 " + (hrs % 24) + " 小时") : (hrs + " 小时");
+      var label = L.staleAge(hrs);
       if (staleAge) staleAge.textContent = label;
+      var staleAgeEn = document.getElementById("stale-age-en");
+      if (staleAgeEn) staleAgeEn.textContent = label;
       staleEl.hidden = false;
     }
   }
@@ -3296,9 +3996,19 @@ _BRIEF_JS = r"""
 """
 
 
-def _count_badge(shown: int, total: int, unit: str = "条") -> str:
+_UNIT_EN = {"条": "items", "组": "groups", "个": "platforms", "份": "snapshots"}
+
+
+def _count_badge(shown: int, total: int, unit: str = "条", lang: Optional[str] = None) -> str:
     """Section count chip that makes truncation explicit ("显示 5 / 共 6 组")."""
-    label = f"显示 {shown} / 共 {total} {unit}" if shown < total else f"共 {total} {unit}"
+    if _lang_full(lang) == "en":
+        en_unit = _UNIT_EN.get(unit, "items")
+        if shown < total:
+            label = f"Showing {shown} / {total} {en_unit}"
+        else:
+            label = f"{total} {en_unit}"
+    else:
+        label = f"显示 {shown} / 共 {total} {unit}" if shown < total else f"共 {total} {unit}"
     return f'<span class="count">{_esc(label)}</span>'
 
 
@@ -3313,70 +4023,86 @@ def _json_for_script(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False).replace("</", "<\\/")
 
 
-def _render_sentinel_html(data: Dict[str, Any]) -> str:
+def _render_sentinel_html(data: Dict[str, Any], lang: Optional[str] = None) -> str:
+    en = _lang_full(lang) == "en"
     alerts = data.get("alerts") or []
     if alerts:
         body = "".join(
             f'<div class="alert {_esc(a.get("level") or "info")}" role="status">{_esc(a.get("text"))}</div>'
             for a in alerts
         )
-        badge = f'<span class="count">{len(alerts)} 条信号</span>'
+        if en:
+            # Rebuild alert texts in English when the page is generated in English.
+            with _LangScope("en"):
+                en_alerts = build_alerts(data)
+            if len(en_alerts) == len(alerts):
+                body = "".join(
+                    f'<div class="alert {_esc(a.get("level") or "info")}" role="status">{_esc(a.get("text"))}</div>'
+                    for a in en_alerts
+                )
+        badge = f'<span class="count">{len(alerts)} 条信号</span>' if not en else f'<span class="count">{len(alerts)} alert' + ("s" if len(alerts) != 1 else "") + '</span>'
     else:
-        body = '<p class="empty">平台覆盖与榜单波动未见异常信号。</p>'
-        badge = '<span class="count">正常</span>'
-    return f'<section id="sentinel"><h2>数据哨兵 {badge}</h2>{body}</section>\n'
+        body = '<p class="empty">平台覆盖与榜单波动未见异常信号。</p>' if not en else '<p class="empty">No anomalies in platform coverage or list churn.</p>'
+        badge = '<span class="count">正常</span>' if not en else '<span class="count">OK</span>'
+    title = "数据哨兵" if not en else "Data sentinel"
+    return f'<section id="sentinel"><h2>{title} {badge}</h2>{body}</section>\n'
 
 
-def _render_watch_html(data: Dict[str, Any]) -> Tuple[str, str]:
+def _render_watch_html(data: Dict[str, Any], lang: Optional[str] = None) -> Tuple[str, str]:
     """Render the 重点关注 section and the JSON data island used by the browser editor."""
+    en = _lang_full(lang) == "en"
     keywords = list(data.get("watch") or [])
     preset_buttons = "".join(
-        f'<button type="button" class="wp-btn" data-pack="{_esc(key)}">{_esc(label)}</button>'
+        f'<button type="button" class="wp-btn" data-pack="{_esc(key)}" data-zh="{_esc(label)}" data-en="{_esc(WATCH_PRESETS_EN.get(key, label))}">{_esc(_preset_label(key, lang))}</button>'
         for key, (label, _kws) in WATCH_PRESETS.items()
-    ) + '<button type="button" class="wp-btn" data-pack="all">全部预设</button>'
+    ) + '<button type="button" class="wp-btn" data-pack="all" data-zh="全部预设" data-en="All presets">' + ("全部预设" if not en else "All presets") + '</button>'
     kw_chips = "".join(f'<span class="kw-chip">{_esc(kw)}</span>' for kw in keywords)
     hits = collect_watch_items(data.get("platforms") or [], keywords)
     rows = []
     for h in hits[:60]:
         kws = "".join(f'<span class="kw-tag">{_esc(k)}</span>' for k in h["matched"])
-        tags = "".join(f'<span class="w-tags">{_esc(t)}</span>' for t in h.get("tags") or [])
+        tag_list = list(h.get("tags") or [])
+        tag_list.sort(key=lambda t: TAG_NAMES_EN.index(_tag_name_zh(t, "en")) if _tag_name_zh(t, "en") in TAG_NAMES_EN else 99)
+        tags = "".join(
+            f'<span class="w-tags" data-zh="{_esc(t)}" data-en="{_esc(_tag_name_zh(t, "en"))}">{_esc(_tag_name_zh(t, lang))}</span>'
+            for t in tag_list)
         heat = f'<span class="heat">{_esc(h["heat_label"])}</span>' if h.get("heat_label") else ""
         rows.append(
-            f'<li class="watch-row"><span class="w-plat">{_esc(h["name"])}</span>'
+            f'<li class="watch-row"><span class="w-plat">{_esc(platform_name(h["platform"], lang) or h["name"])}</span>'
             f'<span class="w-rank">#{_esc(h["rank"])}</span>{_html_link(h["title"], h.get("url"))}'
             f'{heat}<span class="w-kws">{kws}</span>{tags}</li>'
         )
     if not keywords:
-        results_html = '<p class="empty">尚未设置关注词：可输入自定义关键词，或点击预设词包（启用脚本后实时生效）。</p>'
-        count_text = "未设置关注词（可输入自定义词或点选下方预设）"
+        results_html = '<p class="empty">' + ("尚未设置关注词：可输入自定义关键词，或点击预设词包（启用脚本后实时生效）。" if not en else "No watch keywords yet — type a custom keyword or click a preset pack (applied live once scripts run).") + '</p>'
+        count_text = "未设置关注词（可输入自定义词或点选下方预设）" if not en else "No watch keywords yet"
     elif rows:
         results_html = f'<ul class="watch-list">{"".join(rows)}</ul>'
-        count_text = f"命中 {len(hits)} 条 · 关注词 {len(keywords)} 个"
+        count_text = f"命中 {len(hits)} 条 · 关注词 {len(keywords)} 个" if not en else f"{len(hits)} hits · {len(keywords)} keyword(s)"
     else:
-        results_html = '<p class="empty">当前关注词未命中今日榜单。</p>'
-        count_text = f"命中 0 条 · 关注词 {len(keywords)} 个"
+        results_html = '<p class="empty">' + ("当前关注词未命中今日榜单。" if not en else "No items on today's lists match the watchlist yet.") + '</p>'
+        count_text = f"命中 0 条 · 关注词 {len(keywords)} 个" if not en else f"0 hits · {len(keywords)} keyword(s)"
 
     island = {
         "presets": {k: list(v[1]) for k, v in WATCH_PRESETS.items()},
         "items": [
-            {"p": r["platform"], "n": r["name"], "r": it.get("rank"),
+            {"p": r["platform"], "n": platform_name(r["platform"], lang) or r["name"], "r": it.get("rank"),
              "t": it.get("title") or "", "u": it.get("url") if _safe_url(it.get("url")) else "",
-             "h": it.get("heat_label") or "", "g": _item_tags(it)}
+             "h": it.get("heat_label") or "", "g": [[t, _tag_name_zh(t, "en")] for t in _item_tags(it)]}
             for r in data.get("platforms") or [] for it in (r.get("items") or []) if isinstance(it, dict)
         ],
     }
     section = (
-        '<section id="watch"><h2>重点关注 '
+        '<section id="watch"><h2>' + ("重点关注" if not en else "Watchlist") + " "
         f'<span class="count" id="watch-count">{_esc(count_text)}</span></h2>\n'
         '<div class="watch-panel">\n'
         f'<div class="kw-chips" id="kw-chips">{kw_chips}</div>\n'
         '<div class="watch-controls">'
-        '<input type="text" id="watch-input" placeholder="输入自定义关注词，回车添加（可用逗号分隔多个）" aria-label="自定义关注词" autocomplete="off">'
-        '<button type="button" id="watch-add">添加</button>'
-        '<button type="button" id="watch-clear">清空</button>'
-        '<button type="button" id="watch-reset">恢复默认</button>'
+        '<input type="text" id="watch-input" placeholder="' + ("输入自定义关注词，回车添加（可用逗号分隔多个）" if not en else "Type a keyword, press Enter (comma-separated)") + '" aria-label="Custom watch keyword" autocomplete="off">'
+        '<button type="button" id="watch-add">' + ("添加" if not en else "Add") + '</button>'
+        '<button type="button" id="watch-clear">' + ("清空" if not en else "Clear") + '</button>'
+        '<button type="button" id="watch-reset">' + ("恢复默认" if not en else "Reset") + '</button>'
         '</div>\n'
-        f'<div class="watch-presets" aria-label="预设关注词包"><span class="wp-label">预设词包（可多选叠加）：</span>{preset_buttons}</div>\n'
+        f'<div class="watch-presets" aria-label="Preset packs"><span class="wp-label">' + ("预设词包（可多选叠加）：" if not en else "Preset packs:") + f'</span>{preset_buttons}</div>\n'
         '</div>\n'
         f'<div id="watch-results">{results_html}</div>\n'
         '</section>'
@@ -3387,6 +4113,7 @@ def _render_watch_html(data: Dict[str, Any]) -> Tuple[str, str]:
 def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
                       dates: Optional[List[str]] = None, archive_mode: bool = False,
                       stale_after_hours: int = 12,
+                      lang: Optional[str] = None,
                       now: Optional[datetime] = None) -> str:
     """Render the daily brief as a self-contained, regenerable HTML page.
 
@@ -3397,27 +4124,64 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
     """
     s = data["summary"]
     top = data.get("top") or 0
+    lang = _lang_full(lang)
+    zh_cls = "i-zh" if lang == "zh" else "i-zh lang-off"
+    en_cls = "i-en" if lang == "en" else "i-en lang-off"
+
+    def bi(zh_text: str, en_text: str) -> str:
+        """Bilingual inline span pair (CSS shows the one matching html[data-lang])."""
+        return f'<span class="{zh_cls}">{zh_text}</span><span class="{en_cls}">{en_text}</span>'
+
+    def pn(slug: Any, fallback: str) -> str:
+        return platform_name(str(slug or ""), "en") or fallback
+
+    lang_toggle = (
+        f'<button type="button" id="lang-toggle" class="lang-toggle" aria-pressed="{"true" if lang == "en" else "false"}" '
+        f'title="切换语言 / Switch language">{_esc("中文" if lang == "en" else "EN")}</button>'
+    )
+
     refresh_tag = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh and refresh > 0 else ""
     data_at_raw = str(data.get("data_at") or "")
     stale_hours = 0 if archive_mode else max(0, int(stale_after_hours or 0))
     stale_server = False
-    stale_age_text = ""
+    stale_minutes = 0
     if stale_hours > 0 and data_at_raw:
         data_dt = _parse_iso(data_at_raw)
         if data_dt is not None:
-            age_minutes = int(((now or datetime.now(CN_TZ)) - data_dt).total_seconds() // 60)
-            if age_minutes > stale_hours * 60:
+            stale_minutes = int(((now or datetime.now(CN_TZ)) - data_dt).total_seconds() // 60)
+            if stale_minutes > stale_hours * 60:
                 stale_server = True
-                stale_age_text = _fmt_span(age_minutes)
     stale_html = ""
     if stale_hours > 0:
-        recent = f"（最近快照 {_esc(_short_time(data_at_raw))}）" if data_at_raw else ""
+        disp_minutes = stale_minutes if stale_server else 0
+        stale_age_zh = _fmt_span(stale_minutes) if stale_server else ""
+        stale_age_en = _fmt_span(disp_minutes, "en") if stale_server else ""
+        recent = (f"（最近快照 {_esc(_short_time(data_at_raw))}）" if data_at_raw else "")
+        recent_en = (f" (latest snapshot {_esc(_short_time(data_at_raw))})" if data_at_raw else "")
         hidden_attr = "" if stale_server else " hidden"
         stale_html = (
             f'<div class="stale" id="stale" role="status"{hidden_attr}>'
-            f'<b>数据已有 <span id="stale-age">{_esc(stale_age_text)}</span>未更新</b>{recent}。'
-            "定时任务可能没有在运行，可用 <code>social-hot schedule status</code> 检查，"
-            "或重新执行 <code>schedule install</code>。</div>\n"
+            + bi(
+                f'<b>数据已有 <span id="stale-age">{_esc(stale_age_zh)}</span>未更新</b>{recent}。'
+                "定时任务可能没有在运行，可用 <code>social-hot schedule status</code> 检查，"
+                "或重新执行 <code>schedule install</code>。",
+                f'<b>Data is <span id="stale-age-en" hidden>{_esc(stale_age_en)}</span> old</b>{recent_en}. '
+                "The scheduled job may not be running — check with <code>social-hot schedule status</code>, "
+                "or re-run <code>schedule install</code>."
+            ) + "</div>\n"
+        )
+
+    # ---- First-collection baseline hint ----
+    baseline = data.get("baseline") or {}
+    base_slugs = set(baseline.get("platforms") or [])
+    baseline_html = ""
+    if baseline.get("hint"):
+        hint_zh = baseline.get("hint_zh") or baseline["hint"]
+        hint_en = baseline.get("hint_en") or baseline["hint_alt"]
+        baseline_html = (
+            f'<div class="baseline" id="baseline" role="status">'
+            + bi(_esc(hint_zh), _esc(hint_en))
+            + "</div>\n"
         )
 
     current_date = data.get("date")
@@ -3437,60 +4201,67 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
 
         date_parts: List[str] = []
         if archive_mode:
-            date_parts.append('<a href="../index.html">最新一期</a>')
+            date_parts.append('<a href="../index.html">' + bi("最新一期", "Latest") + "</a>")
         if prev_date:
             date_parts.append(f'<a href="{_esc(date_href(prev_date))}" rel="prev">‹ {_esc(prev_date[5:])}</a>')
         date_parts.append(f'<span class="current">{_esc(current_date or "")}</span>')
         if next_date:
             date_parts.append(f'<a href="{_esc(date_href(next_date))}" rel="next">{_esc(next_date[5:])} ›</a>')
-        date_parts.append(f'<a href="{"index.html" if archive_mode else "archive/index.html"}">历史归档</a>')
+        date_parts.append(('<a href="{href}">'.format(href="index.html" if archive_mode else "archive/index.html")
+                           + bi("历史归档", "History") + "</a>"))
         if archive_mode:
-            date_parts.append('<span class="archive-tag">归档页</span>')
-        date_nav_html = f'<nav class="dates" aria-label="日期切换">{"".join(date_parts)}</nav>\n'
+            date_parts.append('<span class="archive-tag">' + bi("归档页", "Archive page") + "</span>")
+        date_nav_html = f'<nav class="dates" aria-label="Date navigation / 日期导航">{"".join(date_parts)}</nav>\n'
 
     description = (
         f"{data.get('date', '')} 热点简报：收录 {s['platforms_included']}/{s['platforms_total']} 个平台、"
         f"{s['items_total']} 条；跨平台热议 {s['cross_platform_topics']} 组，新上榜 {s['new_items']}、"
         f"掉榜 {s['dropped_items']}、排名变化 {s['moved_items']}。"
+        f" Daily hot topics brief: {s['platforms_included']}/{s['platforms_total']} platforms, "
+        f"{s['items_total']} items, {s['cross_platform_topics']} cross-platform topics, "
+        f"{s['new_items']} new, {s['dropped_items']} dropped, {s['moved_items']} moved."
     )
-    platform_options = ['<option value="">全部平台</option>']
+    platform_options = [f'<option value="">{"All platforms" if lang == "en" else "全部平台"}</option>']
     included_slugs = [r.get("platform") for r in data.get("platforms", [])]
     for slug, name, _kind, _note in PLATFORMS:
         if slug in included_slugs:
-            platform_options.append(f'<option value="{_esc(slug)}">{_esc(name)}</option>')
+            disp = platform_name(slug, "en") if lang == "en" else name
+            platform_options.append(f'<option value="{_esc(slug)}">{_esc(disp)}</option>')
     for slug in included_slugs:
         if slug and slug not in PLATFORM_NAMES:
             platform_options.append(f'<option value="{_esc(slug)}">{_esc(slug)}</option>')
     tag_buttons = "".join(
-        f'<button type="button" class="tag-chip" data-tag="{_esc(t)}" aria-pressed="false">{_esc(t)}</button>'
+        f'<button type="button" class="tag-chip" data-tag="{_esc(t)}" aria-pressed="false">'
+        f'{bi(_esc(t), _esc(_tag_name_zh(t, "en")))}</button>'
         for t in TAG_NAMES
     )
     toolbar_html = (
         '<div class="toolbar" id="toolbar" hidden>'
-        '<input type="search" id="q" placeholder="搜索话题 / 关键词…" aria-label="搜索话题" autocomplete="off">'
-        f'<select id="platform" aria-label="按平台筛选">{"".join(platform_options)}</select>'
-        '<button type="button" id="clear-filters">清除</button>'
-        '<button type="button" id="only-notes" aria-pressed="false">只看批注</button>'
-        '<button type="button" id="export-notes">导出批注</button>'
+        f'<input type="search" id="q" placeholder="{_esc("搜索话题 / 关键词…" if lang == "zh" else "Search topics / keywords…")}" '
+        f'aria-label="Search / 搜索" autocomplete="off">'
+        f'<select id="platform" aria-label="Filter by platform / 按平台筛选">{"".join(platform_options)}</select>'
+        f'<button type="button" id="clear-filters">{bi("清除", "Clear")}</button>'
+        f'<button type="button" id="only-notes" aria-pressed="false">{bi("只看批注", "Annotated only")}</button>'
+        f'<button type="button" id="export-notes">{bi("导出批注", "Export notes")}</button>'
         '<span class="result-count" id="result-count" aria-live="polite"></span>'
         "</div>\n"
-        f'<div class="tagbar" id="tagbar" hidden aria-label="按标签筛选">'
-        f'<span class="tagbar-label">标签筛选</span>{tag_buttons}</div>\n'
-        '<p class="empty" id="filter-empty" hidden>当前筛选条件下没有匹配的条目。</p>\n'
+        f'<div class="tagbar" id="tagbar" hidden aria-label="Filter by tag / 按标签筛选">'
+        f'<span class="tagbar-label">{bi("标签筛选", "Tags")}</span>{tag_buttons}</div>\n'
+        f'<p class="empty" id="filter-empty" hidden>{bi("当前筛选条件下没有匹配的条目。", "No items match the current filters.")}</p>\n'
     )
 
     stats = [
-        ("跨平台热议", s["cross_platform_topics"], "#topics"),
-        ("新上榜", s["new_items"], "#changes"),
-        ("掉榜", s["dropped_items"], "#changes"),
-        ("排名变化", s["moved_items"], "#changes"),
-        ("持续在榜", s["persistent_items"], "#trend"),
-        ("热度上升", s["rising_items"], "#trend"),
-        ("跨平台扩散", s["diffusion_topics"], "#trend"),
+        (bi("跨平台热议", "Cross-platform"), s["cross_platform_topics"], "#topics"),
+        (bi("新上榜", "New"), s["new_items"], "#changes"),
+        (bi("掉榜", "Dropped"), s["dropped_items"], "#changes"),
+        (bi("排名变化", "Moved"), s["moved_items"], "#changes"),
+        (bi("持续在榜", "Persistent"), s["persistent_items"], "#trend"),
+        (bi("热度上升", "Rising"), s["rising_items"], "#trend"),
+        (bi("跨平台扩散", "Diffusion"), s["diffusion_topics"], "#trend"),
     ]
     stat_html = "".join(
         f'<a class="stat" href="{_esc(href)}"><div class="num">{_esc(num)}</div>'
-        f'<div class="lbl">{_esc(lbl)}</div></a>'
+        f'<div class="lbl">{lbl}</div></a>'
         for lbl, num, href in stats
     )
 
@@ -3503,7 +4274,8 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
             for m in c["members"]:
                 best.setdefault(m["platform"], m)
             badges = "".join(
-                f'<span class="badge">{_esc(m["name"])} #{_esc(m["rank"])}</span>' for m in best.values()
+                f'<span class="badge">{_esc(platform_name(m["platform"], lang) or m["name"])} #{_esc(m["rank"])}</span>'
+                for m in best.values()
             )
             plats = ",".join(dict.fromkeys(m["platform"] for m in c["members"]))
             group_search = _search_text(c["topic"], *[f'{m["name"]} {m["title"]}' for m in c["members"]])
@@ -3516,7 +4288,8 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
                     _esc(m.get("heat_label") or ""))
                 for m in c["members"]
             )
-            verdict_html = f'<p class="verdict">{_esc(c["verdict"])}</p>' if c.get("verdict") else ""
+            verdict_raw = (c.get("verdict_en") or c.get("verdict")) if lang == "en" else c.get("verdict")
+            verdict_html = f'<p class="verdict">{_esc(verdict_raw)}</p>' if verdict_raw else ""
             cross_parts.append(
                 f'<div class="card filter-group" data-platforms="{_esc(plats)}" '
                 f'data-search="{_esc(group_search)}"><div class="topic">{_esc(c["topic"])}</div>'
@@ -3524,7 +4297,8 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
             )
         cross_html = "".join(cross_parts)
     else:
-        cross_html = '<p class="empty">当日快照未发现同一话题出现在 ≥2 个平台。</p>'
+        cross_html = '<p class="empty">' + bi("当日快照未发现同一话题出现在 ≥2 个平台。",
+                                               "No topic appears on 2+ platforms in today's snapshots.") + "</p>"
 
     # 2. changes
     change_parts = []
@@ -3535,12 +4309,12 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         for it in r["new"]:
             rows.append(
                 f'<li class="filter-item" data-search="{_esc(_search_text("新上榜", it["title"]))}"{_item_meta_attrs(it["title"])}>'
-                f'<span class="tag">新上榜</span>#{_esc(it["rank"])} {_html_link(it["title"], it.get("url"))}</li>'
+                f'<span class="tag">{bi("新上榜", "New")}</span>#{_esc(it["rank"])} {_html_link(it["title"], it.get("url"))}</li>'
             )
         for it in r["dropped"]:
             rows.append(
                 f'<li class="filter-item" data-search="{_esc(_search_text("掉榜", it["title"]))}"{_item_meta_attrs(it["title"])}>'
-                f'<span class="tag drop">掉榜</span>原 #{_esc(it["prev_rank"])} {_html_link(it["title"], it.get("url"))}</li>'
+                f'<span class="tag drop">{bi("掉榜", "Dropped")}</span>{bi("原", "was")} #{_esc(it["prev_rank"])} {_html_link(it["title"], it.get("url"))}</li>'
             )
         for it in r["moved"]:
             arrow = "↑" if it["delta"] > 0 else "↓"
@@ -3549,7 +4323,7 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
                 f'<span class="tag move">{arrow}{abs(int(it["delta"]))}</span>'
                 f'#{_esc(it["prev_rank"])} → #{_esc(it["rank"])} {_html_link(it["title"], it.get("url"))}</li>'
             )
-        depth_badge = (f'<span class="badge plain">{_esc(_depth_note(r))}</span>'
+        depth_badge = (f'<span class="badge plain">{bi(_esc(_depth_note(r)), _esc(_depth_note_en(r)))}</span>'
                        if r.get("truncated") else "")
         up_n = sum(1 for it in r["moved"] if it["delta"] > 0)
         down_n = len(r["moved"]) - up_n
@@ -3562,19 +4336,43 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
             count_bits.append(f"上升 {up_n}")
         if down_n:
             count_bits.append(f"下降 {down_n}")
-        counts_html = f'<span class="change-counts">{" · ".join(count_bits)}</span>' if count_bits else ""
+        count_bits_en = []
+        if r["new"]:
+            count_bits_en.append(f"{len(r['new'])} new")
+        if r["dropped"]:
+            count_bits_en.append(f"{len(r['dropped'])} dropped")
+        if up_n:
+            count_bits_en.append(f"{up_n} up")
+        if down_n:
+            count_bits_en.append(f"{down_n} down")
+        if lang == "en":
+            counts_html = (f'<span class="change-counts">{" · ".join(count_bits_en)}</span>'
+                           if count_bits_en else "")
+        else:
+            counts_html = (f'<span class="change-counts">{" · ".join(count_bits)}</span>'
+                           if count_bits else "")
         # Long change lists start collapsed so they don't bury the rest of the page.
         default_open = len(rows) <= 8
+        plat_name = platform_name(r["platform"], lang) or r["name"]
         change_parts.append(
             f'<details class="card change-group filter-group" data-platforms="{_esc(r["platform"])}" '
             f'data-search="{_esc(_search_text(r["name"], r["platform"]))}" '
             f'data-open="{1 if default_open else 0}"{" open" if default_open else ""}>'
             f'<summary class="change-title"><span class="chev" aria-hidden="true"></span>'
-            f'{_esc(r["name"])} <span class="badge plain">{_esc(r["platform"])}</span>'
+            f'{_esc(plat_name)} '
             f'{counts_html}{depth_badge}</summary>'
             f'<ul class="change-list">{"".join(rows)}</ul></details>'
         )
-    changes_html = "".join(change_parts) or '<p class="empty">各平台与上一份快照相比无变化，或仅有 1 份快照（暂无对比基线）。</p>'
+    if change_parts:
+        changes_html = "".join(change_parts)
+    elif base_slugs:
+        changes_html = ('<p class="empty">' + bi(
+            "本轮为首次基线采集，下一轮采集后这里会显示新上榜、掉榜与排名变化。",
+            "First-collection baseline — new entries, drops and rank moves will appear here after the next round.") + "</p>")
+    else:
+        changes_html = ('<p class="empty">' + bi(
+            "各平台与上一份快照相比无变化，或仅有 1 份快照（暂无对比基线）。",
+            "No changes vs. previous snapshots, or only one snapshot exists (no baseline yet).") + "</p>")
 
     # 3. trend: diffusion / persistent / rising
     diffusion = data["trend"]["diffusion"][:top] if top else data["trend"]["diffusion"]
@@ -3586,27 +4384,32 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
                 if i:
                     steps.append('<span class="arrow">→</span>')
                 steps.append(
-                    f'<span class="step"><b>{_esc(o["name"])}</b> #{_esc(o["rank"])}'
+                    f'<span class="step"><b>{_esc(platform_name(o["platform"], lang) or o["name"])}</b> #{_esc(o["rank"])}'
                     f'<span class="t">{_esc(_short_time(o["first_seen"]))}</span></span>'
                 )
             plats = ",".join(dict.fromkeys(o["platform"] for o in c["order"]))
             search = _search_text(c["topic"], *[f'{o["name"]} {o["title"]}' for o in c["order"]])
             all_text = " ".join([c["topic"]] + [o.get("title") or "" for o in c["order"]])
-            verdict_html = f'<p class="verdict">{_esc(c["verdict"])}</p>' if c.get("verdict") else ""
+            verdict_raw = (c.get("verdict_en") or diffusion_verdict(c, "en")) if lang == "en" else c.get("verdict")
+            verdict_html = f'<p class="verdict">{_esc(verdict_raw)}</p>' if verdict_raw else ""
+            diff_meta_zh = _esc(f"{c['platform_count']} 平台 · 跨 {_fmt_span(c['span_minutes'])}")
+            diff_meta_en = _esc(f"{c['platform_count']} platforms · span {_fmt_span(c['span_minutes'], 'en')}")
             diff_parts.append(
                 f'<div class="card filter-item" data-platforms="{_esc(plats)}" data-search="{_esc(search)}"{_item_meta_attrs(all_text)}>'
                 f'<div class="topic">{_esc(c["topic"])}</div>'
-                f'<div class="meta">{_esc(c["platform_count"])} 平台 · 跨 {_esc(_fmt_span(c["span_minutes"]))}</div>'
+                f'<div class="meta">{bi(diff_meta_zh, diff_meta_en)}</div>'
                 f'{verdict_html}<div class="steps">{"".join(steps)}</div></div>'
             )
         diffusion_html = "".join(diff_parts)
     else:
-        diffusion_html = '<p class="empty">窗口内无跨平台扩散话题。</p>'
+        diffusion_html = '<p class="empty">' + bi(
+            "窗口内无跨平台扩散话题。",
+            "No cross-platform diffusion topics in the window.") + "</p>"
 
     persistent_rows = []
     for r in data["trend"]["platforms"]:
         for p in r.get("persistent") or []:
-            persistent_rows.append((r["platform"], r["name"], p))
+            persistent_rows.append((r["platform"], platform_name(r["platform"], lang) or r["name"], p))
     persistent_rows.sort(key=lambda x: (-x[2]["streak"], x[2].get("rank") if isinstance(x[2].get("rank"), int) else 999))
     if persistent_rows:
         body_rows = []
@@ -3618,53 +4421,69 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
                 delta_html = f'<span class="{cls}">{arrow}{abs(int(delta))}</span>'
             else:
                 delta_html = '<span class="note">—</span>'
+            streak_zh = f"连续 {_esc(p['streak'])} 次"
+            streak_en = f"{_esc(p['streak'])} in a row"
+            seen_zh = f"{_esc(p['appearances'])}/{_esc(p['snapshots_total'])} 份"
+            seen_en = f"{_esc(p['appearances'])}/{_esc(p['snapshots_total'])}"
             row_search = _search_text(pname, p.get("title"), "持续在榜")
             body_rows.append(
                 f'<tr class="filter-item" data-platforms="{_esc(pslug)}" data-search="{_esc(row_search)}"{_item_meta_attrs(p["title"])}>'
                 f'<td>{_esc(pname)}</td><td>#{_esc(p["rank"])}</td>'
                 f'<td>{_html_link(p["title"], p.get("url"))}</td>'
-                f'<td>连续 {_esc(p["streak"])} 次</td>'
-                f'<td>{_esc(p["appearances"])}/{_esc(p["snapshots_total"])} 份</td>'
+                f'<td>{bi(streak_zh, streak_en)}</td>'
+                f'<td>{bi(seen_zh, seen_en)}</td>'
                 f'<td>{delta_html}</td></tr>'
             )
         persistent_html = (
-            '<div class="scroll filter-group"><table><thead><tr><th>平台</th><th>排名</th><th>话题</th>'
-            '<th>连续在榜</th><th>在榜份数</th><th>排名变化</th></tr></thead><tbody>'
+            '<div class="scroll filter-group"><table><thead><tr>'
+            f'<th>{bi("平台", "Platform")}</th><th>{bi("排名", "Rank")}</th><th>{bi("话题", "Topic")}</th>'
+            f'<th>{bi("连续在榜", "Streak")}</th><th>{bi("在榜份数", "Seen in")}</th><th>{bi("排名变化", "Rank change")}</th>'
+            '</tr></thead><tbody>'
             + "".join(body_rows) + "</tbody></table></div>"
         )
     else:
-        persistent_html = '<p class="empty">暂无连续在榜条目（需要至少 2 份快照）。</p>'
+        persistent_html = '<p class="empty">' + bi(
+            "暂无连续在榜条目（需要至少 2 份快照）。",
+            "No persistent entries yet (at least 2 snapshots are needed).") + "</p>"
 
     rising_rows = []
     for r in data["trend"]["platforms"]:
         for p in r.get("rising") or []:
             rising_rows.append((0 if p["basis"] == "heat" else 1,
                                 p.get("heat_growth_pct") or 0.0, p.get("rank_delta") or 0,
-                                r["platform"], r["name"], p))
+                                r["platform"], platform_name(r["platform"], lang) or r["name"], p))
     rising_rows.sort(key=lambda x: (x[0], -x[1], -x[2]))
     if rising_rows:
         body_rows = []
         for basis, _pct, _delta, pslug, pname, p in rising_rows:
             if basis == 0:
-                change_html = f'<span class="up">热度 +{_esc(p["heat_growth_pct"])}%</span>'
-                detail = f'{_fmt_num(p["first_heat"])} → {_fmt_num(p["heat"])}'
+                heat_zh = f"热度 +{_esc(p['heat_growth_pct'])}%"
+                heat_en = f"Heat +{_esc(p['heat_growth_pct'])}%"
+                change_html = f'<span class="up">{bi(heat_zh, heat_en)}</span>'
+                detail_zh = f'{_fmt_num(p["first_heat"])} → {_fmt_num(p["heat"])}'
+                detail_en = detail_zh
                 if p.get("span_minutes") is not None:
-                    detail += f'（{_fmt_span(p["span_minutes"])}）'
+                    detail_zh += f'（{_fmt_span(p["span_minutes"])}）'
+                    detail_en += f' ({_fmt_span(p["span_minutes"], "en")})'
             else:
-                change_html = f'<span class="up">排名 ↑{_esc(p["rank_delta"])}</span>'
-                detail = f'#{_esc(p["first_rank"])} → #{_esc(p["rank"])}（无热度值）'
-            row_search = _search_text(pname, p.get("title"), detail)
+                rank_up_zh = f"排名 ↑{_esc(p['rank_delta'])}"
+                rank_up_en = f"Rank ↑{_esc(p['rank_delta'])}"
+                change_html = f'<span class="up">{bi(rank_up_zh, rank_up_en)}</span>'
+                detail_zh = f'#{_esc(p["first_rank"])} → #{_esc(p["rank"])}（无热度值）'
+                detail_en = f'#{_esc(p["first_rank"])} → #{_esc(p["rank"])} (no heat value)'
+            row_search = _search_text(pname, p.get("title"), detail_zh)
             body_rows.append(
                 f'<tr class="filter-item" data-platforms="{_esc(pslug)}" data-search="{_esc(row_search)}"{_item_meta_attrs(p["title"])}>'
                 f'<td>{_esc(pname)}</td><td>{_html_link(p["title"], p.get("url"))}</td>'
-                f'<td>{change_html}</td><td class="note">{_esc(detail)}</td></tr>'
+                f'<td>{change_html}</td><td class="note">{bi(_esc(detail_zh), _esc(detail_en))}</td></tr>'
             )
         rising_html = (
-            '<div class="scroll filter-group"><table><thead><tr><th>平台</th><th>话题</th><th>变化</th><th>详情</th>'
+            '<div class="scroll filter-group"><table><thead><tr>'
+            f'<th>{bi("平台", "Platform")}</th><th>{bi("话题", "Topic")}</th><th>{bi("变化", "Change")}</th><th>{bi("详情", "Detail")}</th>'
             '</tr></thead><tbody>' + "".join(body_rows) + "</tbody></table></div>"
         )
     else:
-        rising_html = '<p class="empty">暂无上升条目。</p>'
+        rising_html = '<p class="empty">' + bi("暂无上升条目。", "No rising entries yet.") + "</p>"
 
     # 4. per-platform top lists
     watch_keywords = list(data.get("watch") or [])
@@ -3678,46 +4497,67 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
             heat = it.get("heat_label") or (f"heat {it['heat']}" if it.get("heat") is not None else "")
             spark = _sparkline(it.get("rank_history"))
             watched = bool(match_keywords(it.get("title"), watch_keywords))
-            wl_badge = f'<span class="wl-badge"{"" if watched else " hidden"}>关注</span>'
+            wl_badge = (f'<span class="wl-badge"{"" if watched else " hidden"}>{bi("关注", "Watch")}</span>')
             lis.append(
                 f'<li class="filter-item" data-search="{_esc(_search_text(it.get("title"), heat))}"{_item_meta_attrs(it["title"])}>'
                 f'{_html_link(it["title"], it.get("url"))} <span class="heat">{_esc(heat)}</span>{wl_badge}{spark}</li>'
             )
+        plat_name = platform_name(r["platform"], lang) or r["name"]
         plat_cards.append(
             f'<div class="plat-card filter-group" data-platforms="{_esc(r["platform"])}" '
-            f'data-search="{_esc(card_search)}"><div class="plat-head"><span class="plat-name">{_esc(r["name"])} '
-            f'<span class="badge plain">{_esc(r["platform"])}</span></span>'
+            f'data-search="{_esc(card_search)}"><div class="plat-head"><span class="plat-name">{_esc(plat_name)}</span>'
             f'<span class="plat-time">{_esc(_short_time(r.get("snapshot_at")))}</span></div>'
             f'<ol class="ranked">{"".join(lis)}</ol></div>'
         )
-    platforms_html = f'<div class="grid">{"".join(plat_cards)}</div>' if plat_cards else '<p class="empty">当日无平台快照。</p>'
+    platforms_html = f'<div class="grid">{"".join(plat_cards)}</div>' if plat_cards else '<p class="empty">' + bi("当日无平台快照。", "No platform snapshots for this date.") + "</p>"
 
     # 5. notes
     notes = []
     if data["missing"]:
         missing_badges = "".join(
-            f'<span class="badge plain">{_esc(m["name"])} · {_esc(m["platform"])}</span>' for m in data["missing"]
+            f'<span class="badge plain">{_esc(platform_name(m["platform"], lang) or m["name"])} · {_esc(m["platform"])}</span>' for m in data["missing"]
         )
-        notes.append(f'<p class="note">当日无快照平台：</p><div class="badges">{missing_badges}</div>')
-    notes.append('<p class="note">热度口径各平台不同（热度 / 播放 / 搜索人数 / 无热度值），不可跨平台比较数值。</p>')
-    notes.append('<p class="note">新上榜 / 掉榜按两次快照的共同深度截断后比较，避免榜单条数变化被误判为名次变化。</p>')
-    notes.append('<p class="note">跨平台聚类、扩散顺序与趋势均为启发式结果，引用前请核对原始标题与链接。</p>')
-    notes.append('<p class="note">各平台榜单中的小折线为近 12 份快照的排名轨迹（越靠上排名越高；断点表示该份快照未上榜）。</p>')
-    notes.append('<p class="note">重点关注：支持自定义关注词与预设词包（在浏览器中修改后保存在本机 localStorage，后续日期自动沿用，可点「恢复默认」重置为页面配置）。</p>')
-    notes.append('<p class="note">标签为关键词规则自动归类（可多标签），仅供筛选参考；「批注」保存在本机浏览器 localStorage，点击「导出批注」可下载为 Markdown。</p>')
-    notes.append('<p class="note">快捷键：<kbd>/</kbd> 聚焦搜索，<kbd>←</kbd> / <kbd>→</kbd> 切换上一期 / 下一期，'
-                 '<kbd>Esc</kbd> 清除搜索；「新上榜与排名变化」中条目较多的平台默认折叠，点击平台名展开。</p>')
+        notes.append('<p class="note">' + bi("当日无快照平台：", "Platforms without a snapshot today:") + "</p>"
+                     f'<div class="badges">{missing_badges}</div>')
+    notes.append('<p class="note">' + bi(
+        "热度口径各平台不同（热度 / 播放 / 搜索人数 / 无热度值），不可跨平台比较数值。",
+        "Heat is measured differently on each platform (heat / views / searches / none) — do not compare numbers across platforms.") + "</p>")
+    notes.append('<p class="note">' + bi(
+        "新上榜 / 掉榜按两次快照的共同深度截断后比较，避免榜单条数变化被误判为名次变化。",
+        "New/dropped entries are compared at the shared rank depth of both snapshots, so list-length changes are not mistaken for rank moves.") + "</p>")
+    notes.append('<p class="note">' + bi(
+        "跨平台聚类、扩散顺序与趋势均为启发式结果，引用前请核对原始标题与链接。",
+        "Cross-platform clustering, diffusion order and trends are heuristics — verify the original titles and links before citing.") + "</p>")
+    notes.append('<p class="note">' + bi(
+        "各平台榜单中的小折线为近 12 份快照的排名轨迹（越靠上排名越高；断点表示该份快照未上榜）。",
+        "Little sparklines show the rank trajectory over the last 12 snapshots (higher = better rank; gaps mean absent from that snapshot).") + "</p>")
+    notes.append('<p class="note">' + bi(
+        "重点关注：支持自定义关注词与预设词包（在浏览器中修改后保存在本机 localStorage，后续日期自动沿用，可点「恢复默认」重置为页面配置）。",
+        "Watchlist: custom keywords and preset packs are saved in this browser's localStorage, carried over to later dates, and can be reset with the reset button.") + "</p>")
+    notes.append('<p class="note">' + bi(
+        "标签为关键词规则自动归类（可多标签），仅供筛选参考；「批注」保存在本机浏览器 localStorage，点击「导出批注」可下载为 Markdown。",
+        "Tags are rule-based keyword labels (multiple allowed) for filtering only. Notes are stored in this browser's localStorage and can be exported as Markdown.") + "</p>")
+    notes.append('<p class="note">' + bi(
+        "快捷键：<kbd>/</kbd> 聚焦搜索，<kbd>←</kbd> / <kbd>→</kbd> 切换上一期 / 下一期，<kbd>Esc</kbd> 清除搜索；「新上榜与排名变化」中条目较多的平台默认折叠，点击平台名展开。",
+        "Shortcuts: <kbd>/</kbd> focus search, <kbd>←</kbd> / <kbd>→</kbd> previous / next date, <kbd>Esc</kbd> clear search; platforms with many changed entries start collapsed — click the platform name to expand.") + "</p>")
 
     refresh_note = (f" · 页面每 {int(refresh)} 秒自动刷新（保持筛选与滚动位置）"
                     if refresh and refresh > 0 else "")
+    refresh_note_en = (f" · auto-refresh every {int(refresh)}s (keeps filters and scroll)"
+                       if refresh and refresh > 0 else "")
     generated_raw = str(data["generated_at"])
     generated = _esc(generated_raw)
     gen_short = generated_raw[:16].replace("T", " ")
     data_at_html = f' · 数据时间 {_esc(_short_time(data_at_raw))}' if data_at_raw else ""
-    title = _esc(data["title"])
+    data_at_html_en = f' · data at {_esc(_short_time(data_at_raw))}' if data_at_raw else ""
+    title_text = str(data["title"])
+    if lang == "en" and title_text.startswith("每日热点简报"):
+        title_text = title_text.replace("每日热点简报", "Daily Hot Topics Brief", 1)
+    title = _esc(title_text)
     watch_list = list(data.get("watch") or [])
-    watch_section_html, watch_island_json = _render_watch_html(data)
-    sentinel_html = _render_sentinel_html(data)
+    watch_section_html, watch_island_json = _render_watch_html(data, lang=lang)
+    sentinel_html = _render_sentinel_html(data, lang=lang)
+    initial_lang_attr = "zh-CN" if lang == "zh" else "en"
     script = (_BRIEF_JS
               .replace("__REFRESH__", str(int(refresh) if refresh and refresh > 0 else 0))
               .replace("__GENERATED__", _json_for_script(generated_raw))
@@ -3726,11 +4566,7 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
               .replace("__TAG_NAMES__", _json_for_script(TAG_NAMES))
               .replace("__STALE_HOURS__", str(stale_hours))
               .replace("__ARCHIVE__", "true" if archive_mode else "false"))
-    cross_badge = _count_badge(len(cross), len(data["cross_platform"]), "组")
-    change_total = s["new_items"] + s["dropped_items"] + s["moved_items"]
-    diffusion_badge = _count_badge(len(diffusion), int(s.get("diffusion_topics", len(data["trend"]["diffusion"]))), "组")
-    persistent_badge = _count_badge(len(persistent_rows), int(s.get("persistent_items", len(persistent_rows))), "条")
-    rising_badge = _count_badge(len(rising_rows), int(s.get("rising_items", len(rising_rows))), "条")
+
     meta_head = (
         f'<meta name="description" content="{_esc(description)}">\n'
         f'<meta name="social-hot-generated" content="{generated}">\n'
@@ -3738,40 +4574,54 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         f'<meta property="og:description" content="{_esc(description)}">\n'
         '<meta property="og:type" content="website">\n'
     )
+    cross_badge = _count_badge(len(cross), len(data["cross_platform"]), "组", lang)
+    change_total = s["new_items"] + s["dropped_items"] + s["moved_items"]
+    diffusion_badge = _count_badge(len(diffusion), int(s.get("diffusion_topics", len(data["trend"]["diffusion"]))), "组", lang)
+    persistent_badge = _count_badge(len(persistent_rows), int(s.get("persistent_items", len(persistent_rows))), "条", lang)
+    rising_badge = _count_badge(len(rising_rows), int(s.get("rising_items", len(rising_rows))), "条", lang)
+
+    header_meta_zh = _esc(f"日期 {data['date']}{data_at_html} · 生成于 {gen_short} · 收录 {s['platforms_included']}/{s['platforms_total']} 个平台 · 共 {s['items_total']} 条")
+    header_meta_en = _esc(f"Date {data['date']}{data_at_html_en} · Generated {gen_short} · {s['platforms_included']}/{s['platforms_total']} platforms · {s['items_total']} items")
+    footer_zh = _esc(f"由 social-hot v{__version__} 生成 · 快照目录 {data['dir']} · 生成于 {generated_raw}{refresh_note}")
+    footer_en = _esc(f"Generated by social-hot v{__version__} · snapshot dir {data['dir']} · generated {generated_raw}{refresh_note_en}")
+    footer_html = bi(footer_zh, footer_en)
+
+    # HTML skeleton & bilingual labels
     return (
         "<!DOCTYPE html>\n"
-        '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
+        f'<html lang="{initial_lang_attr}" data-lang="{lang}">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"{refresh_tag}\n"
         f"{meta_head}"
         f"<title>{title}</title>\n<style>{_BRIEF_CSS}</style>\n</head>\n<body>\n"
         '<div class="wrap">\n'
         '<header class="top">\n'
-        '<p class="eyebrow">social-hot · 每日热点简报</p>\n'
-        f"<h1>{title}</h1>\n"
-        f'<p class="meta">日期 {_esc(data["date"])}{data_at_html} · 生成于 {_esc(gen_short)} · '
-        f'收录 {_esc(s["platforms_included"])}/{_esc(s["platforms_total"])} 个平台 · '
-        f'共 {_esc(s["items_total"])} 条</p>\n'
-        '<nav class="toc" aria-label="页面导航"><a href="#watch">重点关注</a><a href="#topics">跨平台热议</a>'
-        '<a href="#changes">新上榜与变化</a><a href="#trend">趋势亮点</a><a href="#platforms">各平台榜单</a>'
-        '<a href="#sentinel">数据哨兵</a><a href="#notes">数据说明</a></nav>\n'
+        f'<p class="eyebrow">{bi("social-hot · 每日热点简报", "social-hot · Daily Hot Topics Brief")}</p>\n'
+        f'<div class="head-row"><h1>{title}</h1>{lang_toggle}</div>\n'
+        f'<p class="meta">{bi(header_meta_zh, header_meta_en)}</p>\n'
+        '<nav class="toc" aria-label="Page navigation / 页面导航">'
+        f'<a href="#watch">{bi("重点关注", "Watchlist")}</a><a href="#topics">{bi("跨平台热议", "Cross-platform")}</a>'
+        f'<a href="#changes">{bi("新上榜与变化", "New & changes")}</a><a href="#trend">{bi("趋势亮点", "Trends")}</a>'
+        f'<a href="#platforms">{bi("各平台榜单", "Platform lists")}</a>'
+        f'<a href="#sentinel">{bi("数据哨兵", "Data sentinel")}</a><a href="#notes">{bi("数据说明", "Notes")}</a></nav>\n'
         f"{date_nav_html}"
         "</header>\n"
         f"{stale_html}"
         f"{toolbar_html}"
+        f"{baseline_html}"
         f'<div class="stats">{stat_html}</div>\n'
         f"{watch_section_html}\n"
         f"{sentinel_html}"
-        f'<section id="topics"><h2>跨平台热议话题 {cross_badge}</h2>{cross_html}</section>\n'
-        f'<section id="changes"><h2>新上榜与排名变化 <span class="count">较上一份快照 · 共 {change_total} 条</span></h2>{changes_html}</section>\n'
-        '<section id="trend"><h2>趋势亮点</h2>\n'
-        f'<h3 class="sub">跨平台扩散顺序 {diffusion_badge}</h3>{diffusion_html}\n'
-        f'<h3 class="sub">持续在榜 {persistent_badge}</h3>{persistent_html}\n'
-        f'<h3 class="sub">热度增速 {rising_badge}</h3>{rising_html}\n'
+        f'<section id="topics"><h2>{bi("跨平台热议话题", "Cross-platform topics")} {cross_badge}</h2>{cross_html}</section>\n'
+        f'<section id="changes"><h2>{bi("新上榜与排名变化", "New entries & rank changes")} <span class="count">{bi(f"较上一份快照 · 共 {change_total} 条", f"vs. previous snapshot · {change_total} total")}</span></h2>{changes_html}</section>\n'
+        '<section id="trend"><h2>' + bi("趋势亮点", "Trend highlights") + "</h2>\n"
+        f'<h3 class="sub">{bi("跨平台扩散顺序", "Cross-platform diffusion order")} {diffusion_badge}</h3>{diffusion_html}\n'
+        f'<h3 class="sub">{bi("持续在榜", "Persistent")} {persistent_badge}</h3>{persistent_html}\n'
+        f'<h3 class="sub">{bi("热度增速", "Heat growth")} {rising_badge}</h3>{rising_html}\n'
         "</section>\n"
-        f'<section id="platforms"><h2>各平台 Top {_esc(top)}</h2>{platforms_html}</section>\n'
-        f'<section id="notes"><h2>数据说明</h2>{"".join(notes)}</section>\n'
-        f'<footer>由 social-hot v{_esc(__version__)} 生成 · 快照目录 {_esc(data["dir"])} · 生成于 {generated}{refresh_note}</footer>\n'
+        f'<section id="platforms"><h2>{bi(f"各平台 Top {_esc(top)}", f"Top {_esc(top)} per platform")}</h2>{platforms_html}</section>\n'
+        f'<section id="notes"><h2>{bi("数据说明", "Data notes")}</h2>{"".join(notes)}</section>\n'
+        f"<footer>{footer_html}</footer>\n"
         f'</div>\n<script type="application/json" id="watch-data">{watch_island_json}</script>\n'
         f"<script>{script}</script>\n</body>\n</html>\n"
     )
@@ -3837,6 +4687,8 @@ def _weekday_cn(date_text: str) -> str:
 
 def render_archive_index(entries: List[Dict[str, Any]], latest_date: Optional[str] = None) -> str:
     """Render the archive landing page: one card per brief date with key stats."""
+    if _lang_full(None) == "en":
+        return _render_archive_index_en(entries, latest_date)
     ordered = sorted(entries, key=lambda x: str(x.get("date") or ""), reverse=True)
     if latest_date is None and ordered:
         latest_date = str(ordered[0].get("date") or "")
@@ -3898,10 +4750,76 @@ def render_archive_index(entries: List[Dict[str, Any]], latest_date: Optional[st
     )
 
 
+def _render_archive_index_en(entries: List[Dict[str, Any]], latest_date: Optional[str] = None) -> str:
+    ordered = sorted(entries, key=lambda x: str(x.get("date") or ""), reverse=True)
+    if latest_date is None and ordered:
+        latest_date = str(ordered[0].get("date") or "")
+
+    def _int(entry: Dict[str, Any], key: str) -> int:
+        try:
+            return int(entry.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    changes_list = [_int(e, "new_items") + _int(e, "dropped_items") + _int(e, "moved_items") for e in ordered]
+    max_changes = max(changes_list) if changes_list else 0
+    cards = []
+    for e, changes in zip(ordered, changes_list):
+        date = str(e.get("date") or "")
+        try:
+            weekday = datetime.strptime(date, "%Y-%m-%d").strftime("%a")
+        except (TypeError, ValueError):
+            weekday = ""
+        latest_badge = ' <span class="badge">Latest</span>' if latest_date and date == latest_date else ""
+        pct = int(round(100.0 * changes / max_changes)) if max_changes else 0
+        if changes > 0:
+            pct = max(pct, 4)
+        gen_short = str(e.get("generated_at") or "")[:16].replace("T", " ") or "-"
+        cards.append(
+            f'<a class="arch-card" href="{_esc(date)}.html">'
+            f'<div class="arch-head"><span class="arch-date">{_esc(date)}</span>'
+            f'<span class="arch-week">{_esc(weekday)}</span>{latest_badge}'
+            '<span class="arch-go">Open brief →</span></div>'
+            '<div class="arch-chips">'
+            f'<span class="chip">Platforms <b>{_esc(e.get("platforms_included", "-"))}/{_esc(e.get("platforms_total", "-"))}</b></span>'
+            f'<span class="chip">Items <b>{_esc(e.get("items_total", "-"))}</b></span>'
+            f'<span class="chip">Cross-platform <b>{_esc(e.get("cross_platform_topics", "-"))}</b></span>'
+            f'<span class="chip new">New <b>{_esc(e.get("new_items", "-"))}</b></span>'
+            f'<span class="chip drop">Dropped <b>{_esc(e.get("dropped_items", "-"))}</b></span>'
+            f'<span class="chip">Persistent <b>{_esc(e.get("persistent_items", "-"))}</b></span>'
+            f'<span class="chip">Rising <b>{_esc(e.get("rising_items", "-"))}</b></span>'
+            '</div>'
+            f'<div class="arch-bar" title="{changes} change(s) vs. the previous snapshot">'
+            f'<i style="width:{pct}%"></i></div>'
+            f'<div class="arch-foot">Generated {_esc(gen_short)}</div></a>'
+        )
+    body = "".join(cards) or '<p class="empty">No archive yet.</p>'
+    total_items = sum(_int(e, "items_total") for e in ordered)
+    total_topics = sum(_int(e, "cross_platform_topics") for e in ordered)
+    latest_text = f" · latest {latest_date}" if latest_date else ""
+    desc = f"social-hot daily hot topics brief archive — {len(ordered)} issue(s)."
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>Daily Hot Topics Brief · Archive</title>\n"
+        f'<meta name="description" content="{_esc(desc)}">\n'
+        f"<style>{_BRIEF_CSS}{_ARCHIVE_CSS}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
+        '<header class="top"><p class="eyebrow">social-hot · Archive</p>\n'
+        "<h1>Daily Hot Topics Brief · Archive</h1>\n"
+        f'<p class="meta">{len(ordered)} issue(s){latest_text} · {total_items} items in total · '
+        f'{total_topics} cross-platform topic(s) in total · <a href="../index.html">Open latest →</a></p></header>\n'
+        f'<div class="arch-list">{body}</div>\n'
+        f'<footer>Generated by social-hot v{_esc(__version__)} · {_esc(now_iso())}</footer>\n'
+        "</div>\n</body>\n</html>\n"
+    )
+
+
 def write_brief_html_bundle(out_dir: str, data: Dict[str, Any], *, refresh: int = 0,
                             archive_all: bool = False, directory: Optional[str] = None,
                             top: int = 5, platforms: Optional[List[str]] = None,
-                            title: Optional[str] = None) -> Dict[str, Any]:
+                            title: Optional[str] = None,
+                            lang: str = "zh") -> Dict[str, Any]:
     """Write index.html plus archive/<date>.html, manifest.json and archive/index.html."""
     out_root = os.path.abspath(os.path.expanduser(out_dir))
     archive_dir = os.path.join(out_root, "archive")
@@ -3928,13 +4846,13 @@ def write_brief_html_bundle(out_dir: str, data: Dict[str, Any], *, refresh: int 
     written_archives: List[str] = []
     for date_display in sorted(datas.keys()):
         # Archive pages are static snapshots of a past date: never auto-refresh them.
-        page = render_brief_html(datas[date_display], refresh=0, dates=dates, archive_mode=True)
+        page = render_brief_html(datas[date_display], refresh=0, dates=dates, archive_mode=True, lang=lang)
         path = os.path.join(archive_dir, f"{date_display}.html")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(page)
         written_archives.append(path)
 
-    root_page = render_brief_html(data, refresh=refresh, dates=dates, archive_mode=False)
+    root_page = render_brief_html(data, refresh=refresh, dates=dates, archive_mode=False, lang=lang)
     index_path = os.path.join(out_root, "index.html")
     with open(index_path, "w", encoding="utf-8") as fh:
         fh.write(root_page)
@@ -3942,7 +4860,9 @@ def write_brief_html_bundle(out_dir: str, data: Dict[str, Any], *, refresh: int 
     manifest_path = _save_archive_manifest(archive_dir, manifest)
     archive_index = os.path.join(archive_dir, "index.html")
     with open(archive_index, "w", encoding="utf-8") as fh:
-        fh.write(render_archive_index(list(manifest.values()), latest_date=data["date"]))
+        with _LangScope(lang):
+            index_html_text = render_archive_index(list(manifest.values()), latest_date=data["date"])
+        fh.write(index_html_text)
     return {
         "index": index_path,
         "archive": os.path.join(archive_dir, f"{data['date']}.html"),
@@ -4076,7 +4996,8 @@ def fetch_all(*, limit: int = 10, region: str = "US", timeout: float = 15.0,
 # --------------------------------------------------------------------------- #
 
 def render_platform_md(result: Dict[str, Any]) -> str:
-    lines = [f"## {result['name']} `{result['platform']}` — {result['status']} ({result['count']})"]
+    name = platform_name(str(result.get("platform") or ""), None) if _lang_full(None) == "en" else result["name"]
+    lines = [f"## {name} `{result['platform']}` — {result['status']} ({result['count']})"]
     if result["status"] == "failed":
         code = result.get("error_code")
         lines.append(f"- error: {code + ': ' if code else ''}{result['error']}")
@@ -4095,47 +5016,77 @@ def render_platform_md(result: Dict[str, Any]) -> str:
 
 
 def render_all_md(data: Dict[str, Any]) -> str:
+    en = _lang_full(None) == "en"
     s = data["summary"]
-    lines = [
-        "# 各平台热榜",
-        "",
-        f"- 生成时间：{data['generated_at']} | 每平台前 {data['limit']} 条 | 成功 {s['ok']}/{s['total']}",
-        "",
-        "| 平台 | 状态 | 条数 | 来源 | 说明 |",
-        "|---|---|---|---|---|",
-    ]
+    if en:
+        lines = [
+            "# Social Hot Lists",
+            "",
+            f"- Generated: {data['generated_at']} | top {data['limit']} per platform | ok {s['ok']}/{s['total']}",
+            "",
+            "| Platform | Status | Items | Source | Note |",
+            "|---|---|---|---|---|",
+        ]
+    else:
+        lines = [
+            "# 各平台热榜",
+            "",
+            f"- 生成时间：{data['generated_at']} | 每平台前 {data['limit']} 条 | 成功 {s['ok']}/{s['total']}",
+            "",
+            "| 平台 | 状态 | 条数 | 来源 | 说明 |",
+            "|---|---|---|---|---|",
+        ]
     for r in data["platforms"]:
+        p_name = platform_name(r["platform"], "en") if en else r["name"]
         if r["status"] == "ok":
-            note = "OK（缓存）" if r.get("cached") else "OK"
+            if en:
+                note = "OK (cached)" if r.get("cached") else "OK"
+            else:
+                note = "OK（缓存）" if r.get("cached") else "OK"
         else:
             note = r.get("error") or ""
             if r.get("error_code"):
                 note = f"{r['error_code']}: {note}"
-        lines.append(f"| {r['name']} `{r['platform']}` | {r['status']} | {r['count']} | "
+        lines.append(f"| {p_name} `{r['platform']}` | {r['status']} | {r['count']} | "
                      f"{r.get('backend') or '-'} | {note.replace('|', '/')} |")
     lines.append("")
     cross = data.get("cross_platform")
     if cross is not None:
         if cross:
-            lines.append(f"## 跨平台热议话题（{len(cross)} 组，同一话题出现在 ≥2 个平台）")
-            lines.append("")
+            if en:
+                lines.append(f"## Cross-platform topics ({len(cross)} groups — same topic on 2+ platforms)")
+                lines.append("")
+            else:
+                lines.append(f"## 跨平台热议话题（{len(cross)} 组，同一话题出现在 ≥2 个平台）")
+                lines.append("")
             for idx, c in enumerate(cross, 1):
                 best: Dict[str, Dict[str, Any]] = {}
                 for m in c["members"]:
                     best.setdefault(m["platform"], m)
-                tags = "、".join(f"{m['name']} #{m['rank']}" for m in best.values())
-                lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台：{tags}")
+                if en:
+                    tags = ", ".join(f"{platform_name(m['platform'], 'en')} #{m['rank']}" for m in best.values())
+                    lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} platforms: {tags}")
+                else:
+                    tags = "、".join(f"{m['name']} #{m['rank']}" for m in best.values())
+                    lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台：{tags}")
                 for m in c["members"]:
-                    line = f"   - {m['name']} #{m['rank']}：{m['title']}"
+                    m_name = platform_name(m["platform"], "en") if en else m["name"]
+                    sep = ": " if en else "："
+                    line = f"   - {m_name} #{m['rank']}{sep}{m['title']}"
                     if m.get("heat_label"):
-                        line += f"（{m['heat_label']}）"
+                        line += f" ({m['heat_label']})" if en else f"（{m['heat_label']}）"
                     if m.get("url"):
                         line += f" <{m['url']}>"
                     lines.append(line)
         else:
-            lines.append("## 跨平台热议话题")
-            lines.append("")
-            lines.append("- 本次抓取未发现同一话题出现在 ≥2 个平台。")
+            if en:
+                lines.append("## Cross-platform topics")
+                lines.append("")
+                lines.append("- No topic appeared on 2+ platforms in this fetch.")
+            else:
+                lines.append("## 跨平台热议话题")
+                lines.append("")
+                lines.append("- 本次抓取未发现同一话题出现在 ≥2 个平台。")
         lines.append("")
     for r in data["platforms"]:
         if r["status"] == "ok":
@@ -4143,14 +5094,33 @@ def render_all_md(data: Dict[str, Any]) -> str:
             lines.append("")
     failed = [r for r in data["platforms"] if r["status"] != "ok"]
     if failed:
-        lines.append("## 失败平台")
+        lines.append("## Failed platforms" if en else "## 失败平台")
         for r in failed:
+            p_name = platform_name(r["platform"], "en") if en else r["name"]
             code = r.get("error_code")
-            lines.append(f"- **{r['name']}** `{r['platform']}`: {code + ': ' if code else ''}{r.get('error')}")
+            lines.append(f"- **{p_name}** `{r['platform']}`: {code + ': ' if code else ''}{r.get('error')}")
     return "\n".join(lines).strip() + "\n"
 
 
 def platforms_md() -> str:
+    en = _lang_full(None) == "en"
+    if en:
+        lines = [
+            "# social-hot supported platforms",
+            "",
+            "| Platform | slug | Path | Note | Credentials |",
+            "|---|---|---|---|---|",
+        ]
+        needs = {
+            "youtube": "YOUTUBE_API_KEY (official API; public fallback retired)",
+            "reddit": "recommended REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET (public JSON often 403/429)",
+            "threads": "required THREADS_ACCESS_TOKEN",
+            "tiktok": "none (TikWM; may 403, proxy recommended)",
+        }
+        for slug, _name, kind, _note in PLATFORMS:
+            lines.append(f"| {platform_name(slug, 'en')} | `{slug}` | {kind} | "
+                         f"{PLATFORM_NOTES_EN.get(slug, '')} | {needs.get(slug, 'none')} |")
+        return "\n".join(lines) + "\n"
     lines = [
         "# social-hot 支持平台",
         "",
@@ -4254,23 +5224,32 @@ def doctor_live(timeout: float = 10.0, platforms: Optional[List[str]] = None) ->
 
 
 def render_doctor_live_md(data: Dict[str, Any]) -> str:
+    en = _lang_full(None) == "en"
     s = data["summary"]
-    lines = [
-        "# social-hot doctor --live",
-        "",
-        f"- 生成时间：{data['generated_at']} | 单请求超时 {data['timeout']}s | 成功 {s['ok']}/{s['total']}",
-    ]
+    if en:
+        lines = [
+            "# social-hot doctor --live",
+            "",
+            f"- Generated: {data['generated_at']} | per-request timeout {data['timeout']}s | ok {s['ok']}/{s['total']}",
+        ]
+    else:
+        lines = [
+            "# social-hot doctor --live",
+            "",
+            f"- 生成时间：{data['generated_at']} | 单请求超时 {data['timeout']}s | 成功 {s['ok']}/{s['total']}",
+        ]
     if data.get("proxy_rules"):
         rules = ", ".join(f"{k}={v or 'direct'}" for k, v in data["proxy_rules"].items())
-        lines.append(f"- 代理规则：`{rules}`")
+        lines.append(f"- {'Proxy rules' if en else '代理规则'}：`{rules}`")
     auto = data.get("proxy_auto") or {}
     if auto.get("enabled"):
         detail = auto.get("resolved") or "not detected (direct)"
         if auto.get("source"):
             detail += f" via {auto['source']}"
-        lines.append(f"- 自动代理：{detail}")
+        lines.append(f"- {'Auto proxy' if en else '自动代理'}：{detail}")
     lines += [
         "",
+        "| Platform | Ready | Mode | Live | Latency | Items | Source / Error |" if en else
         "| 平台 | 就绪 | 模式 | 实测 | 耗时 | 条数 | 来源 / 错误 |",
         "|---|---|---|---|---|---|---|",
     ]
@@ -4281,8 +5260,9 @@ def render_doctor_live_md(data: Dict[str, Any]) -> str:
             detail = r.get("error") or ""
             if r.get("error_code"):
                 detail = f"{r['error_code']}: {detail}"
+        p_name = platform_name(r["platform"], "en") if en else r["name"]
         lines.append(
-            f"| {r['name']} `{r['platform']}` | {'yes' if r['ready'] else 'no'} | {r['mode']} | "
+            f"| {p_name} `{r['platform']}` | {'yes' if r['ready'] else 'no'} | {r['mode']} | "
             f"{r['status']} | {r['latency_ms']}ms | {r['count']} | {detail.replace('|', '/')} |"
         )
     return "\n".join(lines).strip() + "\n"
@@ -4329,7 +5309,8 @@ def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_pa
                         times: str = "09:00,14:00,21:00", brief_time: str = "21:05",
                         limit: int = 10, keep: int = 90, top: int = 5, refresh: int = 300,
                         python: Optional[str] = None, script: Optional[str] = None,
-                        proxy: str = "", watch: str = "", watch_packs: Any = None) -> Dict[str, Any]:
+                        proxy: str = "", watch: str = "", watch_packs: Any = None,
+                        lang: str = "zh") -> Dict[str, Any]:
     """Describe the recurring jobs: fetch + regenerate HTML page, plus a daily brief refresh."""
     skill = os.path.abspath(os.path.expanduser(skill_dir))
     snap = os.path.abspath(os.path.expanduser(snap_dir))
@@ -4351,6 +5332,8 @@ def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_pa
         brief_cmd += ["--refresh", str(refresh)]
     if watch_keywords:
         brief_cmd += ["--watch", ",".join(watch_keywords)]
+    if str(lang or "zh").strip().lower().startswith("en"):
+        brief_cmd += ["--lang", "en"]
     return {
         "skill_dir": skill, "snap_dir": snap, "brief_dir": brief_out, "log": log,
         "python": py, "fetch_times": fetch_times, "brief_time": brief_at,
@@ -4567,7 +5550,7 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
                  times: str = "09:00,14:00,21:00", brief_time: str = "21:05", limit: int = 10,
                  keep: int = 90, top: int = 5, refresh: int = 300, backend: str = "auto",
                  python: str = "", dry_run: bool = False, proxy: str = "",
-                 watch: str = "", watch_packs: Any = None) -> Tuple[int, str]:
+                 watch: str = "", watch_packs: Any = None, lang: str = "zh") -> Tuple[int, str]:
     chosen = resolve_backend(backend)
     try:
         if action == "status":
@@ -4604,7 +5587,7 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
                                    log_path=log_path, times=times, brief_time=brief_time,
                                    limit=limit, keep=keep, top=top, refresh=refresh,
                                    python=python or None, script=script_arg, proxy=proxy,
-                                   watch=watch, watch_packs=watch_packs)
+                                   watch=watch, watch_packs=watch_packs, lang=lang)
         if chosen == "launchd":
             res = install_launchd(spec, dry_run=dry_run)
             lines = ["backend: launchd" + (" (dry-run)" if dry_run else "")]
@@ -4642,6 +5625,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "May be given before or after the subcommand."
     )
     parser.add_argument("--version", action="version", version=f"social-hot {__version__}")
+    lang_help = "Output language for human-readable output: zh (default) or en. Also accepted as -L / en before the subcommand."
+    parser.add_argument("--lang", "-L", default=os.environ.get("SOCIAL_HOT_LANG") or "zh",
+                        choices=["zh", "en"], help=lang_help)
     parser.add_argument("--proxy", default=os.environ.get("SOCIAL_HOT_PROXY") or None, help=proxy_help)
     parser.add_argument("--cache-minutes", type=int, default=0,
                         help="Cache successful results in ~/.cache/social-hot for N minutes (0 = off)")
@@ -4649,6 +5635,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_platforms = sub.add_parser("platforms", help="List supported platforms")
     p_platforms.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_platforms.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
     p_platforms.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_doctor = sub.add_parser("doctor", help="Show credential / route readiness (use --live to probe)")
@@ -4656,6 +5643,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_doctor.add_argument("--platform", default="all", help="With --live: platform slug or 'all'")
     p_doctor.add_argument("--timeout", type=float, default=10.0, help="With --live: per-request timeout seconds")
     p_doctor.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_doctor.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
     p_doctor.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_fetch = sub.add_parser("fetch", help="Fetch hot list for one platform or all")
@@ -4664,6 +5652,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_fetch.add_argument("--region", default="US", help="Region for tiktok/youtube/threads (default US)")
     p_fetch.add_argument("--timeout", type=float, default=15.0)
     p_fetch.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_fetch.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
     p_fetch.add_argument("--platforms", default="",
                          help="With 'all': comma-separated slugs to limit the set, e.g. bilibili,weibo")
     p_fetch.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
@@ -4686,6 +5675,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_diff.add_argument("--as-of", default="",
                         help="Only use snapshots on or before this date (YYYY-MM-DD)")
     p_diff.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_diff.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
     p_diff.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_prune = sub.add_parser("prune", help="Delete old snapshots, keeping the newest N per platform")
@@ -4705,6 +5695,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_trend.add_argument("--as-of", default="",
                         help="Only use snapshots on or before this date (YYYY-MM-DD)")
     p_trend.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_trend.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
     p_trend.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_brief = sub.add_parser("brief", help="Render a daily hot-topic brief from snapshots")
@@ -4726,6 +5717,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_brief.add_argument("--watch-pack", action="append", default=[], metavar="NAME",
                          help=f"Watch preset pack(s) ({', '.join(list(WATCH_PRESETS) + ['all'])}); repeatable or comma-separated")
     p_brief.add_argument("--format", choices=["markdown", "json", "html"], default="markdown")
+    p_brief.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
     p_brief.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_sched = sub.add_parser("schedule", help="Install/remove the built-in OS schedule "
@@ -4756,6 +5748,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                          help="For 'install': default watch keywords embedded into scheduled brief regeneration")
     p_sched.add_argument("--watch-pack", action="append", default=[], metavar="NAME",
                          help="For 'install': default watch preset pack(s) embedded into scheduled brief")
+    p_sched.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"],
+                         help="For 'install': language of the regenerated brief page (zh default, en)")
 
     args = parser.parse_args(argv)
     try:
@@ -4764,6 +5758,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Invalid --proxy: {exc}", file=sys.stderr)
         return 2
     set_cache(args.cache_minutes)
+    set_lang(args.lang)
 
     if args.cmd == "platforms":
         if args.format == "json":
@@ -4885,7 +5880,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 bundle = write_brief_html_bundle(
                     args.output_dir, data, refresh=args.refresh, archive_all=args.archive_all,
-                    directory=args.dir, top=args.top, platforms=slugs, title=args.title or None)
+                    directory=args.dir, top=args.top, platforms=slugs, title=args.title or None,
+                    lang=args.lang)
             except OSError as exc:
                 print(f"brief: cannot write {args.output_dir}: {exc}", file=sys.stderr)
                 return 2
@@ -4897,7 +5893,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.format == "json":
             text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
         elif args.format == "html":
-            text = render_brief_html(data, refresh=args.refresh)
+            text = render_brief_html(data, refresh=args.refresh, lang=args.lang)
         else:
             text = render_brief_md(data)
         out_path = args.output
@@ -4932,6 +5928,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             dry_run=args.dry_run, proxy=args.proxy or "",
             watch=getattr(args, "watch", "") or "",
             watch_packs=getattr(args, "watch_pack", None) or None,
+            lang=getattr(args, "lang", None) or "zh",
         )
         (sys.stdout if rc == 0 else sys.stderr).write(text)
         return rc

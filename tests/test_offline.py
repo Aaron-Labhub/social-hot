@@ -1938,5 +1938,219 @@ class BriefV10Tests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertIn("watch preset", msg)
 
 
+class BriefV11BilingualTests(_SnapshotFactoryMixin, unittest.TestCase):
+    """v0.11.0: bilingual output + first-collection baseline + simultaneous-vs-diffusion verdicts."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-v11-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(hot.set_lang, "zh")
+
+    def tearDown(self):
+        hot.set_lang("zh")
+
+    def _it(self, rank, title, heat=None):
+        return hot.item(rank, title, f"https://example.com/{rank}", heat=heat)
+
+    def _build_two_rounds(self):
+        # Round 1 (09:00): baseline only, identical items on two platforms.
+        self.write_snapshot("bilibili", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            self._it(1, "苹果", 100), self._it(2, "旧闻A", 50), self._it(3, "旧闻B", 40)], limit=3)
+        self.write_snapshot("weibo", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            self._it(1, "苹果", 500), self._it(2, "旧闻C", 300)], limit=2)
+        # Round 2 (11:00): same topic on both platforms, 2h apart in collection time.
+        self.write_snapshot("bilibili", "20261219T110000000000", "2026-12-19T11:00:00+08:00", [
+            self._it(1, "苹果", 250), self._it(2, "旧闻A", 50), self._it(3, "旧闻B", 40)], limit=3)
+        self.write_snapshot("weibo", "20261219T110000000000", "2026-12-19T11:00:00+08:00", [
+            self._it(1, "苹果", 900), self._it(2, "旧闻C", 300)], limit=2)
+
+    # -- simultaneous vs diffusion ---------------------------------------
+
+    def test_simultaneous_boards_are_not_called_diffusion(self):
+        members = [
+            {"platform": "bilibili", "name": "B站", "rank": 1, "title": "苹果"},
+            {"platform": "weibo", "name": "微博", "rank": 2, "title": "苹果"},
+        ]
+        same = {"bilibili": "2026-12-19T09:00:00+08:00", "weibo": "2026-12-19T09:00:00+08:00"}
+        zh = hot.cross_verdict("苹果", members, same)
+        self.assertIn("同步上榜", zh)
+        self.assertNotIn("扩散", zh)
+        en = hot.cross_verdict("苹果", members, same, "en")
+        self.assertIn("at the same time", en)
+        self.assertNotIn("spread over", en)
+        self.assertNotIn("扩散", en)
+        # 3 minutes apart is still "same round", not diffusion.
+        near = {"bilibili": "2026-12-19T09:00:00+08:00", "weibo": "2026-12-19T09:03:00+08:00"}
+        self.assertIn("同步上榜", hot.cross_verdict("苹果", members, near))
+        # 10+ minutes apart IS diffusion.
+        far = {"bilibili": "2026-12-19T09:00:00+08:00", "weibo": "2026-12-19T11:00:00+08:00"}
+        self.assertIn("扩散至", hot.cross_verdict("苹果", members, far))
+        self.assertIn("spread over 2 h", hot.cross_verdict("苹果", members, far, "en"))
+
+    # -- first-collection baseline ----------------------------------------
+
+    def test_first_collection_produces_friendly_baseline_not_empty_wall(self):
+        self.write_snapshot("bilibili", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            self._it(1, "苹果", 100), self._it(2, "旧闻A", 50)], limit=2)
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=2)
+        baseline = data["baseline"]
+        self.assertEqual(baseline["platforms"], ["bilibili"])
+        self.assertIn("首轮基线采集", baseline["hint"])
+        self.assertIn("Baseline collected for 1 platform", baseline["hint_alt"])
+        html_text = hot.render_brief_html(data, stale_after_hours=0)
+        self.assertIn('id="baseline"', html_text)
+        self.assertIn("下一轮采集后这里会自动出现换榜与趋势", html_text)
+        self.assertIn("after the next round", html_text)
+        # The changes section shows the friendly empty state, not a bare "no changes".
+        changes_html = html_text.split('<section id="changes">')[1].split("</section>")[0]
+        self.assertIn("首次基线采集", changes_html)
+        self.assertNotIn("暂无对比基线", changes_html)
+
+    def test_baseline_hint_disappears_after_second_round(self):
+        # Fresh directory holding only round 1 (09:00): baseline for both platforms.
+        self._build_two_rounds()
+        first = os.path.join(self.tmp, "first")
+        for slug in ("bilibili", "weibo"):
+            os.makedirs(os.path.join(first, slug), exist_ok=True)
+            src = os.path.join(self.tmp, slug, "20261219T090000000000.json")
+            shutil.copy(src, os.path.join(first, slug, "20261219T090000000000.json"))
+        d0 = hot.brief_snapshots(first, date="2026-12-19", top=3)
+        self.assertEqual(d0["baseline"]["platforms"], ["bilibili", "weibo"])
+        self.assertIn("首轮基线采集", d0["baseline"]["hint"])
+        self.assertIn("Baseline collected", d0["baseline"]["hint_alt"])
+        # Both rounds present: no baseline hint, real cross-platform topic instead.
+        self._build_two_rounds()
+        second = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3)
+        self.assertEqual(second["baseline"]["platforms"], [])
+        self.assertEqual(second["baseline"]["hint"], "")
+        self.assertIn("苹果", [c["topic"] for c in second["cross_platform"]])
+
+    # -- bilingual markdown ------------------------------------------------
+
+    def test_english_markdown_and_html(self):
+        self._build_two_rounds()
+        hot.set_lang("en")
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3)
+        self.assertEqual(data["title"], "Daily Hot Topics Brief · 2026-12-19")
+        self.assertTrue(data["cross_platform"])
+        cross = data["cross_platform"][0]
+        self.assertIn("platforms", cross["verdict_en"])
+        self.assertTrue(cross["verdict_en"].isascii() or "（" not in cross["verdict_en"])
+        md = hot.render_brief_md(data)
+        self.assertIn("# Daily Hot Topics Brief · 2026-12-19", md)
+        self.assertIn("## 1. Cross-platform topics", md)
+        self.assertIn("## 5. Data notes", md)
+        self.assertNotIn("## 一、", md)
+        self.assertNotIn("数据说明", md)
+        # Unsetting the thread-local language returns to Chinese (default).
+        hot.set_lang("zh")
+        zh_md = hot.render_brief_md(hot.brief_snapshots(self.tmp, date="2026-12-19", top=3))
+        self.assertIn("## 一、跨平台热议", zh_md)
+
+        # HTML generated in English starts in English and still carries Chinese nodes for the toggle.
+        hot.set_lang("en")
+        en_data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3)
+        html_text = hot.render_brief_html(en_data, stale_after_hours=0)
+        self.assertIn('<html lang="en" data-lang="en">', html_text)
+        self.assertIn('<h1>Daily Hot Topics Brief · 2026-12-19</h1>', html_text)
+        self.assertIn('id="lang-toggle"', html_text)
+        self.assertIn('class="i-zh lang-off"', html_text)
+        self.assertIn('class="i-en"', html_text)
+        for placeholder in ("__LANG__", "__EXPORT_LABEL__"):
+            self.assertNotIn(placeholder, html_text)
+
+    def test_html_default_language_is_chinese_with_english_fallback_nodes(self):
+        self._build_two_rounds()
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3)
+        html_text = hot.render_brief_html(data, stale_after_hours=0)
+        self.assertIn('<html lang="zh-CN" data-lang="zh">', html_text)
+        self.assertIn('class="i-zh"', html_text)
+        self.assertIn('class="i-en lang-off"', html_text)
+        # The Chinese page still contains the English strings for one-click switching.
+        self.assertIn("Cross-platform topics", html_text)
+        self.assertIn("Daily Hot Topics Brief", html_text)
+        self.assertIn("Watchlist", html_text)
+        self.assertIn("Data sentinel", html_text)
+        # Count chips and platform options keep the exact Chinese form for the default page.
+        self.assertIn('<option value="bilibili">B站</option>', html_text)
+        self.assertIn('id="lang-toggle"', html_text)
+        # Count chips stay Chinese on the default page and render "Showing X / Y groups" in English.
+        self.assertIn("共 5 条", html_text)
+        self.assertIn("5 items", html_text)
+        self.assertIn("显示", html_text)
+
+    def test_english_renders_for_diff_trend_and_archive_index(self):
+        self._build_two_rounds()
+        hot.set_lang("en")
+        diff_md = hot.render_diff_md(hot.diff_snapshots(self.tmp, ["bilibili", "weibo"]))
+        self.assertIn("# Hot list changes", diff_md)
+        trend_md = hot.render_trend_md(hot.trend_snapshots(self.tmp, ["bilibili"]))
+        self.assertIn("# Hot list trend analysis", trend_md)
+        arch = hot.render_archive_index([
+            {"date": "2026-12-19", "generated_at": "2026-12-19T21:05:00+08:00",
+             "platforms_included": 2, "platforms_total": 12, "items_total": 5,
+             "cross_platform_topics": 1, "new_items": 3, "dropped_items": 2,
+             "persistent_items": 1, "rising_items": 1},
+        ], latest_date="2026-12-19")
+        self.assertIn('<html lang="en">', arch)
+        self.assertIn("Daily Hot Topics Brief · Archive", arch)
+        self.assertIn("Open latest", arch)
+        hot.set_lang("zh")
+        zh_arch = hot.render_archive_index([{"date": "2026-12-19"}])
+        self.assertIn("每日热点简报 · 历史归档", zh_arch)
+
+    def test_cli_lang_en_switches_markdown_and_html(self):
+        self._build_two_rounds()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            rc = hot.main(["brief", "--dir", self.tmp, "--date", "2026-12-19", "--top", "2",
+                           "--lang", "en", "--format", "markdown"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("# Daily Hot Topics Brief · 2026-12-19", out)
+        self.assertIn("## 5. Data notes", out)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            rc = hot.main(["-L", "en", "platforms"])
+        self.assertEqual(rc, 0)
+        self.assertIn("# social-hot supported platforms", buf.getvalue())
+        # --lang en on a subcommand is not sticky: the next call defaults to Chinese again.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            rc = hot.main(["platforms"])
+        self.assertEqual(rc, 0)
+        self.assertIn("# social-hot 支持平台", buf.getvalue())
+        self.assertEqual(hot._lang_full(None), "zh")
+
+    def test_schedule_spec_carries_lang_en(self):
+        spec = hot.build_schedule_spec(skill_dir=self.tmp, snap_dir=self.tmp + "/s",
+                                       brief_dir=self.tmp + "/w", lang="en")
+        self.assertIn("--lang", spec["brief_cmd"])
+        self.assertEqual(spec["brief_cmd"][spec["brief_cmd"].index("--lang") + 1], "en")
+        zh_spec = hot.build_schedule_spec(skill_dir=self.tmp, snap_dir=self.tmp + "/s2",
+                                          brief_dir=self.tmp + "/w2")
+        self.assertNotIn("--lang", zh_spec["brief_cmd"])
+
+    def test_bundle_carries_lang_to_archive_pages(self):
+        self._build_two_rounds()
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=2)
+        out = os.path.join(self.tmp, "site")
+        hot.set_lang("en")
+        bundle = hot.write_brief_html_bundle(out, data, directory=self.tmp, archive_all=True,
+                                             top=2, lang="en")
+        with open(os.path.join(out, "index.html"), "r", encoding="utf-8") as fh:
+            index_html = fh.read()
+        with open(os.path.join(out, "archive", "index.html"), "r", encoding="utf-8") as fh:
+            archive_index = fh.read()
+        with open(os.path.join(out, "archive", "2026-12-19.html"), "r", encoding="utf-8") as fh:
+            archive_page = fh.read()
+        self.assertIn('<html lang="en" data-lang="en">', index_html)
+        self.assertIn('<html lang="en" data-lang="en">', archive_page)
+        self.assertIn("Daily Hot Topics Brief · Archive", archive_index)
+        self.assertEqual(bundle["archive_index"], os.path.join(out, "archive", "index.html"))
+        self.assertIn('href="archive/index.html"', index_html)
+        self.assertIn('href="index.html"', archive_page)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
