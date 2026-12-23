@@ -1279,15 +1279,24 @@ class ScheduleTests(unittest.TestCase):
 
 
 class PackagingTests(unittest.TestCase):
-    def test_pyproject_version_matches(self):
-        try:
-            import tomllib
-        except ImportError:
-            self.skipTest("tomllib requires Python 3.11+")
-        with open(os.path.join(ROOT, "pyproject.toml"), "rb") as fh:
-            meta = tomllib.load(fh)
-        self.assertEqual(meta["project"]["version"], hot.__version__)
-        self.assertEqual(meta["project"]["scripts"]["social-hot"], "hot:main")
+    def test_skill_only_packaging_and_version(self):
+        # Pure Skill project: no Python packaging / console-script entry point.
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "pyproject.toml")))
+        with open(os.path.join(ROOT, "SKILL.md"), "r", encoding="utf-8") as fh:
+            skill = fh.read()
+        self.assertTrue(skill.startswith("---\n"))
+        self.assertIn("name: social-hot", skill.split("---", 2)[1])
+        self.assertIn("description:", skill.split("---", 2)[1])
+        self.assertTrue(os.path.exists(os.path.join(ROOT, "scripts", "hot.py")))
+        with open(os.path.join(ROOT, "CHANGELOG.md"), "r", encoding="utf-8") as fh:
+            changelog = fh.read()
+        self.assertIn(f"## {hot.__version__} ", changelog)
+        with open(os.path.join(ROOT, "README.md"), "r", encoding="utf-8") as fh:
+            readme = fh.read()
+        self.assertIn("Agent Skill", readme)
+        self.assertNotIn("pipx install", readme)
+        self.assertNotIn("uv tool install", readme)
+        self.assertNotIn("pip install .", readme)
 
     def test_invalid_proxy_cli(self):
         err = io.StringIO()

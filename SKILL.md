@@ -9,7 +9,7 @@ description: 抓取 12 个社媒平台的公开热榜 / 热门话题（B站、�
 
 ## 用法
 
-在 skill 目录下执行（也可用绝对路径；`pip install .` 后可直接用 `social-hot` 命令）：
+在 skill 目录下执行（也可用绝对路径；以下命令供 AI 内部调用，面向用户的 README 不教命令行用法）：
 
 ```bash
 # 查看支持平台

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1 (2026-12-23)
+
+- Position as a pure Agent Skill open-source project: removed `pyproject.toml` and the `social-hot` pip/console-script entry point (no more pip/pipx/uv CLI installation)
+- Rewrote README for Skill users: CI / license / version badges, conversation examples, WorkBuddy global/project skill folder installation (`npx skills add` and other Agent Skills clients), credential/proxy guidance, and a short developer-only test section
+- Tests: skill-only packaging check (verifies no `pyproject.toml`, `SKILL.md` frontmatter and CHANGELOG version match, works on Python 3.9 without `tomllib`); README consistency check
+
 ## 0.10.0 (2026-12-23)
 
 - Watchlist (关注词) with both custom input and presets: `brief --watch "政策,芯片"` and `brief --watch-pack ai|policy|finance|tech|all` (repeatable or comma-separated, combined and de-duplicated, capped at 30 keywords); ASCII keywords use word-boundary matching so `AI` does not match `said`, while CJK keywords match substrings
