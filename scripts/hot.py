@@ -50,7 +50,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -80,9 +80,11 @@ PLATFORMS: List[Tuple[str, str, str, str]] = [
     ("wikipedia", "Wikipedia", "free", "昨日最多浏览条目（英文站）"),
     ("appstore", "App Store", "free", "免费应用榜（按 --region 指定国家）"),
     ("steam", "Steam", "free", "热销榜（按 --region 指定地区）"),
+    ("rss", "RSS 订阅", "custom", "自定义 RSS/Atom 订阅源（--rss-feed / --rss-file / rss-feeds.txt）"),
 ]
 
 PLATFORM_ORDER = [p[0] for p in PLATFORMS]
+DEFAULT_PLATFORM_ORDER = [p[0] for p in PLATFORMS if p[0] != "rss"]
 PLATFORM_NAMES = {p[0]: p[1] for p in PLATFORMS}
 PLATFORM_KIND = {p[0]: p[2] for p in PLATFORMS}
 
@@ -108,7 +110,7 @@ class FetchError(RuntimeError):
 INTL_PLATFORMS = {
     "x", "tiktok", "youtube", "reddit", "threads",
     "google_trends", "hackernews", "github", "bluesky", "mastodon",
-    "wikipedia", "appstore", "steam",
+    "wikipedia", "appstore", "steam", "rss",
 }
 REGION_PLATFORMS = {"x", "tiktok", "youtube", "threads", "google_trends", "appstore", "steam"}
 
@@ -124,6 +126,8 @@ _LOCAL_PROXY_PORTS = (7897, 7890, 1087, 10809)
 _TLS = threading.local()
 _CACHE_MINUTES: int = 0
 _CACHE_DIR: str = os.path.join(os.path.expanduser("~"), ".cache", "social-hot")
+_RSS_FEEDS: Optional[List[str]] = None
+_RSS_FILE: Optional[str] = None
 
 
 def _parse_scutil_proxy(text: str) -> Optional[str]:
@@ -514,6 +518,102 @@ def _to_iso_datetime(value: Any) -> Optional[str]:
         return dt.isoformat()
     except ValueError:
         return clean(text, 40)
+
+
+_RSS_DEFAULT_FILES = (
+    os.path.join(".", "rss-feeds.txt"),
+    os.path.join(os.path.expanduser("~"), ".config", "social-hot", "rss-feeds.txt"),
+)
+
+
+def _parse_rss_entry(line: Any) -> Optional[Tuple[str, str]]:
+    text = str(line or "").strip()
+    if not text or text.startswith("#"):
+        return None
+    name = ""
+    if "|" in text:
+        left, right = text.split("|", 1)
+        name = left.strip()
+        url = right.strip()
+    else:
+        url = text
+    if not url.lower().startswith(("http://", "https://")):
+        return None
+    return name[:80], url
+
+
+def _parse_rss_lines(text: Any) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    for line in str(text or "").splitlines():
+        entry = _parse_rss_entry(line)
+        if entry:
+            out.append(entry)
+    return out
+
+
+def set_rss_config(feeds: Optional[List[str]] = None, file_path: Optional[str] = None) -> None:
+    """Configure custom RSS feeds (CLI --rss-feed / --rss-file)."""
+    global _RSS_FEEDS, _RSS_FILE
+    _RSS_FEEDS = [str(x).strip() for x in (feeds or []) if str(x).strip()] or None
+    _RSS_FILE = str(file_path).strip() if file_path else None
+
+
+def rss_feeds(raise_errors: bool = False) -> List[Tuple[str, str]]:
+    """Resolve configured RSS feeds: CLI feeds -> file -> env -> default files."""
+    entries: List[Tuple[str, str]] = []
+    for raw in _RSS_FEEDS or []:
+        entry = _parse_rss_entry(raw)
+        if entry:
+            entries.append(entry)
+    file_path = _RSS_FILE
+    if file_path:
+        path = os.path.abspath(os.path.expanduser(file_path))
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                entries.extend(_parse_rss_lines(fh.read()))
+        except OSError as exc:
+            if raise_errors:
+                raise FetchError(f"RSS feed file not found: {path}", code="missing_config") from exc
+    elif not _RSS_FEEDS:
+        env_raw = (os.environ.get("SOCIAL_HOT_RSS_FEEDS") or "").strip()
+        if env_raw:
+            entries.extend(_parse_rss_lines(env_raw.replace(",", "\n")))
+        else:
+            for candidate in _RSS_DEFAULT_FILES:
+                path = os.path.abspath(os.path.expanduser(candidate))
+                if os.path.isfile(path):
+                    try:
+                        with open(path, "r", encoding="utf-8") as fh:
+                            entries.extend(_parse_rss_lines(fh.read()))
+                    except OSError:
+                        pass
+                    break
+    out: List[Tuple[str, str]] = []
+    seen = set()
+    for name, url in entries:
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append((name, url))
+    return out
+
+
+def rss_configured() -> bool:
+    return bool(rss_feeds())
+
+
+def default_slugs_for_dir(directory: Optional[str] = None) -> List[str]:
+    """Default platform set for snapshot commands: include rss only when it has snapshots."""
+    if directory:
+        root = os.path.abspath(os.path.expanduser(directory))
+        if os.path.isdir(os.path.join(root, "rss")):
+            return list(PLATFORM_ORDER)
+    return list(DEFAULT_PLATFORM_ORDER)
+
+
+def fetch_default_slugs() -> List[str]:
+    """Default set for `fetch all`: include rss only when feeds are configured."""
+    return list(PLATFORM_ORDER) if rss_configured() else list(DEFAULT_PLATFORM_ORDER)
 
 
 def _balanced_end(text: str, start: int) -> Optional[int]:
@@ -1491,6 +1591,190 @@ def hot_steam(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]
     return out, "steam_top_sellers_api"
 
 
+def _rss_local_tag(tag: Any) -> str:
+    return str(tag).rsplit("}", 1)[-1].lower()
+
+
+def _rss_first_text(node: Any, names: Tuple[str, ...]) -> str:
+    for child in list(node):
+        if _rss_local_tag(child.tag) in names:
+            text = "".join(child.itertext()).strip()
+            if text:
+                return text
+    return ""
+
+
+def _rss_link(node: Any, base_url: str) -> Optional[str]:
+    fallback = ""
+    for child in list(node):
+        if _rss_local_tag(child.tag) != "link":
+            continue
+        href = str(child.attrib.get("href") or "").strip()
+        rel = str(child.attrib.get("rel") or "").strip().lower()
+        text = "".join(child.itertext()).strip()
+        if href and rel in ("", "alternate"):
+            return urllib.parse.urljoin(base_url, href)
+        if text and not href:
+            return urllib.parse.urljoin(base_url, text)
+        if href and not fallback:
+            fallback = href
+    if fallback:
+        return urllib.parse.urljoin(base_url, fallback)
+    guid = _rss_first_text(node, ("guid", "id"))
+    if guid.lower().startswith(("http://", "https://")):
+        return guid
+    return None
+
+
+def _parse_rss_xml(xml_text: str, feed_url: str, feed_name: str = "") -> Tuple[str, List[dict]]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise FetchError(
+            f"Invalid RSS/Atom XML from {urllib.parse.urlsplit(feed_url).netloc}",
+            code="parse_error",
+        ) from exc
+    root_name = _rss_local_tag(root.tag)
+    feed_title = clean(feed_name, 80) or ""
+    raw_items: List[Any] = []
+    if root_name == "rss":
+        channel = next((c for c in list(root) if _rss_local_tag(c.tag) == "channel"), None)
+        if channel is None:
+            return feed_title, []
+        feed_title = feed_title or (clean(_rss_first_text(channel, ("title",)), 80) or "")
+        raw_items = [c for c in list(channel) if _rss_local_tag(c.tag) == "item"]
+    elif root_name == "feed":
+        feed_title = feed_title or (clean(_rss_first_text(root, ("title",)), 80) or "")
+        raw_items = [c for c in list(root) if _rss_local_tag(c.tag) == "entry"]
+    elif root_name == "rdf":
+        feed_title = feed_title or (clean(_rss_first_text(root, ("title",)), 80) or "")
+        raw_items = [c for c in list(root) if _rss_local_tag(c.tag) == "item"]
+    else:
+        raw_items = [c for c in list(root) if _rss_local_tag(c.tag) in ("item", "entry")]
+    if not feed_title:
+        feed_title = urllib.parse.urlsplit(feed_url).netloc or "RSS"
+    out: List[dict] = []
+    for node in raw_items:
+        title = clean(_rss_first_text(node, ("title",)), 200)
+        if not title:
+            continue
+        date_raw = _rss_first_text(node, ("pubdate", "published", "updated", "date", "modified"))
+        categories: List[str] = []
+        for child in list(node):
+            if _rss_local_tag(child.tag) == "category":
+                cat = clean("".join(child.itertext()), 40)
+                if cat and cat not in categories:
+                    categories.append(cat)
+        out.append({
+            "title": title,
+            "url": _rss_link(node, feed_url),
+            "text": clean(_rss_first_text(node, ("description", "summary", "content", "encoded")), 300),
+            "author": clean(_rss_first_text(node, ("author", "creator")), 80),
+            "published_at": _to_iso_datetime(date_raw) if date_raw else None,
+            "categories": categories,
+        })
+    return feed_title, out
+
+
+def hot_rss(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
+    feeds = rss_feeds(raise_errors=True)
+    if not feeds:
+        raise FetchError(
+            "No RSS feeds configured; pass --rss-feed URL or --rss-file FILE, or create "
+            "rss-feeds.txt (one URL per line, optional 'Name | URL'), or set SOCIAL_HOT_RSS_FEEDS",
+            code="missing_config",
+        )
+    # Fetch feeds concurrently so one slow server cannot stall the whole run.
+    # Worker threads inherit the routing context (proxy scope + time budget)
+    # from the thread that invoked the adapter.
+    slug = getattr(_TLS, "slug", None)
+    deadline = getattr(_TLS, "deadline", None)
+    live_probe = bool(getattr(_TLS, "live_probe", False))
+
+    def fetch_one(pair: Tuple[int, Tuple[str, str]]) -> Tuple[int, str, str, List[dict], Optional[BaseException]]:
+        idx, (name, feed_url) = pair
+        _TLS.slug = slug
+        _TLS.deadline = deadline
+        _TLS.live_probe = live_probe
+        try:
+            xml_text = http_text(
+                feed_url,
+                {"Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8",
+                 **BROWSER_HEADERS},
+                timeout,
+            )
+            feed_title, rows = _parse_rss_xml(xml_text, feed_url, name)
+            return idx, feed_url, feed_title, rows, None
+        except FetchError as exc:
+            return idx, feed_url, "", [], exc
+        except Exception as exc:  # noqa: BLE001 - one bad feed must not kill the rest
+            return idx, feed_url, "", [], exc
+
+    indexed = list(enumerate(feeds))
+    if len(indexed) == 1:
+        fetched = [fetch_one(indexed[0])]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(indexed))) as pool:
+            fetched = list(pool.map(fetch_one, indexed))
+
+    entries: List[dict] = []
+    errors: List[BaseException] = []
+    for idx, feed_url, feed_title, rows, err in fetched:
+        if err is not None:
+            errors.append(err)
+            continue
+        for row in rows:
+            row["feed"] = clean(feed_title, 40) or urllib.parse.urlsplit(feed_url).netloc
+            row["feed_index"] = idx
+            entries.append(row)
+    if not entries:
+        if errors:
+            first = errors[0]
+            raise FetchError(
+                f"All {len(feeds)} RSS feed(s) failed: {first}",
+                code=getattr(first, "code", "fetch_error"),
+            ) from first
+        raise FetchError("RSS feeds returned no entries", code="empty_result")
+
+    def _ts(row: dict) -> float:
+        dt = _parse_iso(row.get("published_at"))
+        return dt.timestamp() if dt else 0.0
+
+    entries.sort(key=lambda r: (-_ts(r), r.get("feed_index", 0)))
+    out: List[dict] = []
+    seen = set()
+    for row in entries:
+        if len(out) >= limit:
+            break
+        if row.get("url"):
+            try:
+                p = urllib.parse.urlsplit(str(row["url"]))
+                key = f"{p.scheme}://{p.netloc.lower()}{p.path.rstrip('/')}"
+                if p.query:
+                    key += f"?{p.query}"
+                key = key.lower()
+            except ValueError:
+                key = str(row["url"]).lower()
+        else:
+            key = "t:" + normalize_title(row.get("title"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item(
+            len(out) + 1, row["title"],
+            row.get("url") if _safe_url(row.get("url")) else None,
+            text=row.get("text"),
+            author=row.get("author") or row.get("feed"),
+            heat=None,
+            heat_label=row.get("feed"),
+            metrics={"feed": row.get("feed"), "categories": row.get("categories") or []},
+            published_at=row.get("published_at"),
+        ))
+    if not out:
+        raise FetchError("RSS feeds returned no usable entries", code="empty_result")
+    return out, "rss_atom_custom_feeds"
+
+
 ADAPTERS: Dict[str, Callable[[int, str, float], Tuple[List[dict], str]]] = {
     "bilibili": hot_bilibili,
     "douyin": hot_douyin,
@@ -1512,6 +1796,7 @@ ADAPTERS: Dict[str, Callable[[int, str, float], Tuple[List[dict], str]]] = {
     "wikipedia": hot_wikipedia,
     "appstore": hot_appstore,
     "steam": hot_steam,
+    "rss": hot_rss,
 }
 
 
@@ -1978,7 +2263,7 @@ def diff_platform(directory: str, slug: str, compare_to: str = "prev",
 def diff_snapshots(directory: str, platforms: Optional[List[str]] = None,
                    compare_to: str = "prev", as_of: Optional[str] = None) -> Dict[str, Any]:
     as_of_key = _normalize_date_key(as_of)
-    slugs = platforms or PLATFORM_ORDER
+    slugs = platforms or default_slugs_for_dir(directory)
     return {
         "generated_at": now_iso(),
         "dir": os.path.abspath(os.path.expanduser(directory)),
@@ -2290,7 +2575,7 @@ def topic_diffusion(directory: str, platforms: Optional[List[str]] = None, windo
     appearance per platform is recorded and ordered by time.
     """
     as_of_key = _normalize_date_key(as_of)
-    slugs = platforms or PLATFORM_ORDER
+    slugs = platforms or default_slugs_for_dir(directory)
     order = {slug: i for i, slug in enumerate(PLATFORM_ORDER)}
     far_future = datetime(9999, 12, 31, tzinfo=CN_TZ)
     clusters: List[Dict[str, Any]] = []
@@ -2361,7 +2646,7 @@ def topic_diffusion(directory: str, platforms: Optional[List[str]] = None, windo
 def trend_snapshots(directory: str, platforms: Optional[List[str]] = None, window: int = 20,
                     as_of: Optional[str] = None, min_streak: int = 2, top: int = 5) -> Dict[str, Any]:
     as_of_key = _normalize_date_key(as_of)
-    slugs = platforms or PLATFORM_ORDER
+    slugs = platforms or default_slugs_for_dir(directory)
     rows = [trend_platform(directory, slug, window=window, as_of=as_of_key,
                            min_streak=min_streak, top=top) for slug in slugs]
     diffusion = topic_diffusion(directory, platforms=slugs, window=window, as_of=as_of_key)
@@ -2584,7 +2869,7 @@ def _item_rank_history(directory: str, slug: str, as_of_key: Optional[str],
 def _snapshot_dates(directory: str, platforms: Optional[List[str]] = None) -> List[str]:
     """All snapshot dates (YYYYMMDD, ascending) present under the directory."""
     root = os.path.expanduser(directory)
-    slugs = platforms or PLATFORM_ORDER
+    slugs = platforms or default_slugs_for_dir(directory)
     dates = set()
     for slug in slugs:
         for name in _snapshot_files(os.path.join(root, slug)):
@@ -2616,7 +2901,7 @@ def _preset_label(key: str, lang: Any = None) -> str:
     return label
 _WATCH_SPLIT_RE = re.compile(r"[,，、;；\n]+")
 _MAX_WATCH_KEYWORDS = 30
-_MAX_WATCH_LEN = 40
+_MAX_WATCH_LEN = 80
 
 TAG_RULES: List[Tuple[str, List[str]]] = [
     ("政策监管", ["政策", "监管", "国务院", "央行", "发改委", "关税", "制裁", "条例", "处罚", "立案", "法院", "违法"]),
@@ -2713,6 +2998,7 @@ def _tag_internal(name: Any) -> str:
         return TAG_NAMES[TAG_NAMES_EN.index(text)]
     return text
 _KW_CACHE: Dict[str, Any] = {}
+_REGEX_CACHE: Dict[str, Any] = {}
 
 
 def _kw_re(keyword: str):
@@ -2730,11 +3016,111 @@ def _kw_re(keyword: str):
     return pat
 
 
+def _regex_rule(term: str):
+    """Compile a /regex/ watch term; returns None when the term is not a regex."""
+    term = str(term or "").strip()
+    if len(term) < 3 or not (term.startswith("/") and term.endswith("/")):
+        return None
+    if term in _REGEX_CACHE:
+        return _REGEX_CACHE[term]
+    try:
+        rx = re.compile(term[1:-1], re.IGNORECASE)
+    except re.error:
+        rx = None
+    _REGEX_CACHE[term] = rx
+    return rx
+
+
+def _split_plus_terms(rule: str) -> List[str]:
+    """Split a '+a+b' rule on '+', ignoring '+' inside /regex/."""
+    parts: List[str] = []
+    buf: List[str] = []
+    in_re = False
+    for ch in str(rule or ""):
+        if ch == "/":
+            in_re = not in_re
+            buf.append(ch)
+        elif ch == "+" and not in_re:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _term_matches(term: str, text: str) -> bool:
+    term = str(term or "").strip()
+    if not term:
+        return False
+    rx = _regex_rule(term)
+    if rx is not None:
+        return bool(rx.search(text))
+    return bool(_kw_re(term).search(text))
+
+
+def _watch_rule_matches(rule: str, text: str) -> bool:
+    """Match one positive watch rule: word, /regex/, or +a+b (with optional !negative terms)."""
+    rule = str(rule or "").strip()
+    if not rule or rule.startswith("!"):
+        return False
+    if rule.startswith("+"):
+        parts = _split_plus_terms(rule[1:])
+        positive = [p for p in parts if not p.startswith("!")]
+        negative = [p[1:].strip() for p in parts if p.startswith("!") and len(p) > 1]
+        if not positive:
+            return False
+        if not all(_term_matches(p, text) for p in positive):
+            return False
+        return not any(_term_matches(p, text) for p in negative)
+    return _term_matches(rule, text)
+
+
 def match_keywords(text: Any, keywords: List[str]) -> List[str]:
+    """Match watch rules against text.
+
+    Supported syntax: plain keyword, ``!exclude`` (global negative), ``/regex/``,
+    and ``+a+b`` (all terms required; ``!term`` inside excludes). ASCII terms keep
+    word-boundary matching so ``AI`` does not match ``said``.
+    """
     t = str(text or "")
     if not t or not keywords:
         return []
-    return [kw for kw in keywords if kw and _kw_re(kw).search(t)]
+    negatives: List[str] = []
+    for kw in keywords:
+        s = str(kw or "").strip()
+        if s.startswith("!") and len(s) > 1:
+            negatives.append(s[1:].strip())
+    if any(_watch_rule_matches(n, t) for n in negatives if n):
+        return []
+    out: List[str] = []
+    for kw in keywords:
+        s = str(kw or "").strip()
+        if not s or s.startswith("!"):
+            continue
+        if _watch_rule_matches(s, t):
+            out.append(s)
+    return out
+
+
+def _split_watch_text(text: Any) -> List[str]:
+    """Split watch input on commas/semicolons/newlines, keeping /regex/ intact."""
+    parts: List[str] = []
+    buf: List[str] = []
+    in_re = False
+    for ch in str(text or ""):
+        if ch == "/":
+            in_re = not in_re
+            buf.append(ch)
+        elif ch in ",，、;；\n" and not in_re:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return parts
 
 
 def resolve_watch(watch: Any = None, watch_packs: Any = None) -> List[str]:
@@ -2745,10 +3131,10 @@ def resolve_watch(watch: Any = None, watch_packs: Any = None) -> List[str]:
     """
     raw_watch: List[str] = []
     if isinstance(watch, str):
-        raw_watch = _WATCH_SPLIT_RE.split(watch)
+        raw_watch = _split_watch_text(watch)
     elif isinstance(watch, (list, tuple, set)):
         for item in watch:
-            raw_watch.extend(_WATCH_SPLIT_RE.split(str(item)))
+            raw_watch.extend(_split_watch_text(item))
 
     packs: List[str] = []
     if isinstance(watch_packs, str):
@@ -2916,6 +3302,7 @@ PLATFORM_EN: Dict[str, str] = {
     "wikipedia": "Wikipedia",
     "appstore": "App Store",
     "steam": "Steam",
+    "rss": "RSS",
 }
 PLATFORM_NOTES_EN: Dict[str, str] = {
     "bilibili": "popular video ranking",
@@ -2938,6 +3325,7 @@ PLATFORM_NOTES_EN: Dict[str, str] = {
     "wikipedia": "most-viewed articles yesterday (English Wikipedia)",
     "appstore": "top free apps (by --region)",
     "steam": "top sellers (by --region)",
+    "rss": "custom RSS/Atom feeds (--rss-feed / --rss-file / rss-feeds.txt)",
 }
 PLATFORM_DESCRIPTIONS_EN: Dict[str, str] = {
     "bilibili": "Popular videos in China",
@@ -2960,6 +3348,7 @@ PLATFORM_DESCRIPTIONS_EN: Dict[str, str] = {
     "wikipedia": "Wikipedia most-viewed articles",
     "appstore": "App Store top free apps",
     "steam": "Steam top sellers",
+    "rss": "Custom RSS/Atom feeds",
 }
 
 
@@ -3087,7 +3476,7 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
                     watch: Any = None, watch_packs: Any = None) -> Dict[str, Any]:
     """Build a daily brief from the latest snapshot of each platform on ``date``."""
     root = os.path.abspath(os.path.expanduser(directory))
-    slugs = platforms or PLATFORM_ORDER
+    slugs = platforms or default_slugs_for_dir(root)
     date_key = _normalize_date_key(date)
     if not date_key:
         keys = [f[:8] for slug in slugs for f in _snapshot_files(os.path.join(root, slug))]
@@ -4113,18 +4502,76 @@ _BRIEF_JS = r"""
     var post = /[A-Za-z0-9_]$/.test(kw) ? "(?![A-Za-z0-9_])" : "";
     return new RegExp(pre + esc + post, "i");
   }
+  function ruleTermMatches(term, text) {
+    term = String(term || "").trim();
+    if (!term) return false;
+    if (term.length >= 3 && term.charAt(0) === "/" && term.charAt(term.length - 1) === "/") {
+      try { return new RegExp(term.slice(1, -1), "i").test(text); } catch (e) { return false; }
+    }
+    var re = kwRe(term);
+    return !!(re && re.test(text));
+  }
+  function splitPlusTerms(rule) {
+    var parts = [], buf = "", inRe = false;
+    for (var i = 0; i < rule.length; i++) {
+      var ch = rule.charAt(i);
+      if (ch === "/") { inRe = !inRe; buf += ch; }
+      else if (ch === "+" && !inRe) { parts.push(buf); buf = ""; }
+      else { buf += ch; }
+    }
+    if (buf) parts.push(buf);
+    var out = [];
+    for (var j = 0; j < parts.length; j++) {
+      var p = parts[j].trim();
+      if (p) out.push(p);
+    }
+    return out;
+  }
+  function ruleMatches(rule, text) {
+    rule = String(rule || "").trim();
+    if (!rule || rule.charAt(0) === "!") return false;
+    if (rule.charAt(0) === "+") {
+      var parts = splitPlusTerms(rule.slice(1));
+      var pos = [], neg = [];
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i].charAt(0) === "!") neg.push(parts[i].slice(1));
+        else pos.push(parts[i]);
+      }
+      if (!pos.length) return false;
+      for (var a = 0; a < pos.length; a++) if (!ruleTermMatches(pos[a], text)) return false;
+      for (var b = 0; b < neg.length; b++) if (ruleTermMatches(neg[b], text)) return false;
+      return true;
+    }
+    return ruleTermMatches(rule, text);
+  }
   function matchKws(text, kws) {
     var out = [];
     var t = String(text || "");
     if (!t) return out;
+    for (var n = 0; n < kws.length; n++) {
+      var neg = String(kws[n] || "").trim();
+      if (neg.charAt(0) === "!" && neg.length > 1 && ruleMatches(neg.slice(1), t)) return [];
+    }
     for (var i = 0; i < kws.length; i++) {
-      var re = kwRe(kws[i]);
-      if (re && re.test(t)) out.push(kws[i]);
+      var kw = String(kws[i] || "").trim();
+      if (!kw || kw.charAt(0) === "!") continue;
+      if (ruleMatches(kw, t)) out.push(kw);
     }
     return out;
   }
+  function splitWatchInput(raw) {
+    var parts = [], buf = "", inRe = false;
+    for (var i = 0; i < raw.length; i++) {
+      var ch = raw.charAt(i);
+      if (ch === "/") { inRe = !inRe; buf += ch; }
+      else if (!inRe && /[,，、;；\n]/.test(ch)) { parts.push(buf); buf = ""; }
+      else { buf += ch; }
+    }
+    if (buf) parts.push(buf);
+    return parts;
+  }
   function addWatchKeyword(kw) {
-    var clean = String(kw || "").replace(/\s+/g, " ").trim().slice(0, 40);
+    var clean = String(kw || "").replace(/\s+/g, " ").trim().slice(0, 80);
     if (!clean) return;
     var lower = clean.toLowerCase();
     for (var i = 0; i < watchKws.length; i++) {
@@ -4274,7 +4721,7 @@ _BRIEF_JS = r"""
   function commitWatchInput() {
     if (!watchInput) return;
     var raw = watchInput.value;
-    var parts = raw.split(/[,，、;；\n]+/);
+    var parts = splitWatchInput(raw);
     for (var i = 0; i < parts.length; i++) addWatchKeyword(parts[i]);
     watchInput.value = "";
     renderWatch();
@@ -4493,7 +4940,7 @@ def _render_watch_html(data: Dict[str, Any], lang: Optional[str] = None) -> Tupl
         '<div class="watch-panel">\n'
         f'<div class="kw-chips" id="kw-chips">{kw_chips}</div>\n'
         '<div class="watch-controls">'
-        '<input type="text" id="watch-input" placeholder="' + ("输入自定义关注词，回车添加（可用逗号分隔多个）" if not en else "Type a keyword, press Enter (comma-separated)") + '" aria-label="Custom watch keyword" autocomplete="off">'
+        '<input type="text" id="watch-input" placeholder="' + ("输入关注词/规则，回车添加（!排除、+组合、/正则/）" if not en else "Type keyword/rule, press Enter (!exclude, +and, /regex/)") + '" aria-label="Custom watch keyword" autocomplete="off">'
         '<button type="button" id="watch-add">' + ("添加" if not en else "Add") + '</button>'
         '<button type="button" id="watch-clear">' + ("清空" if not en else "Clear") + '</button>'
         '<button type="button" id="watch-reset">' + ("恢复默认" if not en else "Reset") + '</button>'
@@ -4928,8 +5375,8 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         "各平台榜单中的小折线为近 12 份快照的排名轨迹（越靠上排名越高；断点表示该份快照未上榜）。",
         "Little sparklines show the rank trajectory over the last 12 snapshots (higher = better rank; gaps mean absent from that snapshot).") + "</p>")
     notes.append('<p class="note">' + bi(
-        "重点关注：支持自定义关注词与预设词包（在浏览器中修改后保存在本机 localStorage，后续日期自动沿用，可点「恢复默认」重置为页面配置）。",
-        "Watchlist: custom keywords and preset packs are saved in this browser's localStorage, carried over to later dates, and can be reset with the reset button.") + "</p>")
+        "重点关注：支持自定义关注词/规则（!词 排除、+词1+词2 同时包含、/正则/）与预设词包（在浏览器中修改后保存在本机 localStorage，后续日期自动沿用，可点「恢复默认」重置为页面配置）。",
+        "Watchlist: custom keywords/rules (!exclude, +term1+term2 all-of, /regex/) and preset packs are saved in this browser's localStorage, carried over to later dates, and can be reset with the reset button.") + "</p>")
     notes.append('<p class="note">' + bi(
         "标签为关键词规则自动归类（可多标签），仅供筛选参考；「批注」保存在本机浏览器 localStorage，点击「导出批注」可下载为 Markdown。",
         "Tags are rule-based keyword labels (multiple allowed) for filtering only. Notes are stored in this browser's localStorage and can be exported as Markdown.") + "</p>")
@@ -5353,7 +5800,7 @@ def fetch_hot(platform: str, *, limit: int = 10, region: str = "US", timeout: fl
 
 def fetch_all(*, limit: int = 10, region: str = "US", timeout: float = 15.0,
               platforms: Optional[List[str]] = None, cluster: bool = True) -> Dict[str, Any]:
-    slugs = PLATFORM_ORDER if platforms is None else platforms
+    slugs = fetch_default_slugs() if platforms is None else platforms
     results: Dict[str, Dict[str, Any]] = {}
     if not slugs:
         return {
@@ -5512,6 +5959,7 @@ def platforms_md() -> str:
             "reddit": "recommended REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET (public JSON often 403/429)",
             "threads": "required THREADS_ACCESS_TOKEN",
             "tiktok": "none (TikWM; may 403, proxy recommended)",
+            "rss": "custom (--rss-feed / --rss-file / rss-feeds.txt)",
         }
         for slug, _name, kind, _note in PLATFORMS:
             lines.append(f"| {platform_name(slug, 'en')} | `{slug}` | {kind} | "
@@ -5528,6 +5976,7 @@ def platforms_md() -> str:
         "reddit": "推荐 REDDIT_CLIENT_ID/SECRET（公开 hot.json 常 403/429）",
         "threads": "必需 THREADS_ACCESS_TOKEN",
         "tiktok": "无（TikWM，可能 403，建议走代理）",
+        "rss": "自定义（--rss-feed / --rss-file / rss-feeds.txt）",
     }
     for slug, name, kind, note in PLATFORMS:
         lines.append(f"| {name} | `{slug}` | {kind} | {note} | {needs.get(slug, '无')} |")
@@ -5553,6 +6002,9 @@ def doctor_payload() -> Dict[str, Any]:
             ready = True
             hint = ("official OAuth" if (env["REDDIT_CLIENT_ID"] and env["REDDIT_CLIENT_SECRET"])
                     else "public JSON fallback (often 403/429)")
+        elif slug == "rss":
+            ready = rss_configured()
+            hint = "ready" if ready else "set --rss-feed, --rss-file or rss-feeds.txt"
         else:
             ready = True
             hint = "free"
@@ -5564,7 +6016,7 @@ def doctor_payload() -> Dict[str, Any]:
 
 def doctor_live(timeout: float = 10.0, platforms: Optional[List[str]] = None) -> Dict[str, Any]:
     """Probe every platform with a real 1-item fetch (cache bypassed) and report latency."""
-    slugs = PLATFORM_ORDER if platforms is None else platforms
+    slugs = fetch_default_slugs() if platforms is None else platforms
     readiness = {row["platform"]: row for row in doctor_payload()["platforms"]}
     old_cache = _CACHE_MINUTES
     set_cache(0)
@@ -5706,7 +6158,7 @@ def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_pa
                         limit: int = 10, keep: int = 90, top: int = 5, refresh: int = 300,
                         python: Optional[str] = None, script: Optional[str] = None,
                         proxy: str = "", watch: str = "", watch_packs: Any = None,
-                        lang: str = "zh") -> Dict[str, Any]:
+                        lang: str = "zh", rss_file: str = "") -> Dict[str, Any]:
     """Describe the recurring jobs: fetch + regenerate HTML page, plus a daily brief refresh."""
     skill = os.path.abspath(os.path.expanduser(skill_dir))
     snap = os.path.abspath(os.path.expanduser(snap_dir))
@@ -5721,6 +6173,8 @@ def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_pa
                  "--audit-log", os.path.join(brief_out, "audit.jsonl")]
     if proxy:
         fetch_cmd += ["--proxy", proxy]
+    if rss_file:
+        fetch_cmd += ["--rss-file", os.path.abspath(os.path.expanduser(rss_file))]
     watch_keywords = resolve_watch(watch, watch_packs)
     brief_cmd = [py, "-IB", entry, "brief", "--dir", snap, "--top", str(top),
                  "--format", "html", "--output-dir", brief_out]
@@ -5946,7 +6400,8 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
                  times: str = "09:00,14:00,21:00", brief_time: str = "21:05", limit: int = 10,
                  keep: int = 90, top: int = 5, refresh: int = 300, backend: str = "auto",
                  python: str = "", dry_run: bool = False, proxy: str = "",
-                 watch: str = "", watch_packs: Any = None, lang: str = "zh") -> Tuple[int, str]:
+                 watch: str = "", watch_packs: Any = None, lang: str = "zh",
+                 rss_file: str = "") -> Tuple[int, str]:
     chosen = resolve_backend(backend)
     try:
         if action == "status":
@@ -5983,7 +6438,8 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
                                    log_path=log_path, times=times, brief_time=brief_time,
                                    limit=limit, keep=keep, top=top, refresh=refresh,
                                    python=python or None, script=script_arg, proxy=proxy,
-                                   watch=watch, watch_packs=watch_packs, lang=lang)
+                                   watch=watch, watch_packs=watch_packs, lang=lang,
+                                   rss_file=rss_file)
         if chosen == "launchd":
             res = install_launchd(spec, dry_run=dry_run)
             lines = ["backend: launchd" + (" (dry-run)" if dry_run else "")]
@@ -6040,6 +6496,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_doctor.add_argument("--timeout", type=float, default=10.0, help="With --live: per-request timeout seconds")
     p_doctor.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p_doctor.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
+    p_doctor.add_argument("--rss-feed", action="append", default=[], metavar="URL",
+                          help="Custom RSS/Atom feed URL (repeatable); used by --live for the rss platform")
+    p_doctor.add_argument("--rss-file", default="",
+                          help="File with RSS/Atom feeds (one URL per line, optional 'Name | URL')")
     p_doctor.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_fetch = sub.add_parser("fetch", help="Fetch hot list for one platform or all")
@@ -6051,6 +6511,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_fetch.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
     p_fetch.add_argument("--platforms", default="",
                          help="With 'all': comma-separated slugs to limit the set, e.g. bilibili,weibo")
+    p_fetch.add_argument("--rss-feed", action="append", default=[], metavar="URL",
+                         help="Custom RSS/Atom feed URL for the rss platform (repeatable)")
+    p_fetch.add_argument("--rss-file", default="",
+                         help="File with RSS/Atom feeds (one URL per line, optional 'Name | URL')")
     p_fetch.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
     p_fetch.add_argument("--cache-minutes", type=int, default=argparse.SUPPRESS,
                          help="Cache successful results for N minutes (0 = off)")
@@ -6109,7 +6573,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_brief.add_argument("--archive-all", action="store_true",
                          help="With --format html --output-dir: also render archive pages for every snapshot date")
     p_brief.add_argument("--watch", default="",
-                         help="Custom watch keywords (comma-separated), highlighted in 重点关注")
+                         help="Custom watch keywords/rules (comma-separated): '!term' excludes, "
+                              "'+a+b' requires all, '/regex/' matches a pattern")
     p_brief.add_argument("--watch-pack", action="append", default=[], metavar="NAME",
                          help=f"Watch preset pack(s) ({', '.join(list(WATCH_PRESETS) + ['all'])}); repeatable or comma-separated")
     p_brief.add_argument("--format", choices=["markdown", "json", "html"], default="markdown")
@@ -6144,6 +6609,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                          help="For 'install': default watch keywords embedded into scheduled brief regeneration")
     p_sched.add_argument("--watch-pack", action="append", default=[], metavar="NAME",
                          help="For 'install': default watch preset pack(s) embedded into scheduled brief")
+    p_sched.add_argument("--rss-file", default="",
+                         help="For 'install': RSS/Atom feed list embedded into scheduled fetch (resolved to an absolute path)")
     p_sched.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"],
                          help="For 'install': language of the regenerated brief page (zh default, en)")
 
@@ -6153,6 +6620,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except ValueError as exc:
         print(f"Invalid --proxy: {exc}", file=sys.stderr)
         return 2
+    set_rss_config(getattr(args, "rss_feed", None), getattr(args, "rss_file", ""))
     set_cache(args.cache_minutes)
     set_lang(args.lang)
 
@@ -6325,6 +6793,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             watch=getattr(args, "watch", "") or "",
             watch_packs=getattr(args, "watch_pack", None) or None,
             lang=getattr(args, "lang", None) or "zh",
+            rss_file=getattr(args, "rss_file", "") or "",
         )
         (sys.stdout if rc == 0 else sys.stderr).write(text)
         return rc

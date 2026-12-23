@@ -1099,9 +1099,9 @@ class BriefTests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertEqual(data["date"], "2026-12-19")
         self.assertEqual(data["title"], "每日热点简报 · 2026-12-19")
         s = data["summary"]
-        self.assertEqual(s["platforms_total"], len(hot.PLATFORMS))
+        self.assertEqual(s["platforms_total"], len(hot.DEFAULT_PLATFORM_ORDER))
         self.assertEqual(s["platforms_included"], 3)
-        self.assertEqual(s["platforms_missing"], len(hot.PLATFORMS) - 3)
+        self.assertEqual(s["platforms_missing"], len(hot.DEFAULT_PLATFORM_ORDER) - 3)
         self.assertEqual(s["items_total"], 5)
         self.assertEqual(s["cross_platform_topics"], 1)
         self.assertEqual(s["new_items"], 1)
@@ -2272,6 +2272,108 @@ class BriefV11BilingualTests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertEqual(bundle["archive_index"], os.path.join(out, "archive", "index.html"))
         self.assertIn('href="archive/index.html"', index_html)
         self.assertIn('href="index.html"', archive_page)
+
+
+class RssAndRuleTests(unittest.TestCase):
+    """v0.13.0: custom RSS/Atom sources and advanced watch-rule syntax."""
+
+    def test_watch_rule_syntax(self):
+        self.assertEqual(hot.match_keywords("AI 招聘", ["AI", "!招聘"]), [])
+        self.assertEqual(hot.match_keywords("AI 芯片", ["AI", "!招聘"]), ["AI"])
+        self.assertEqual(hot.match_keywords("AI 芯片", ["+AI+芯片"]), ["+AI+芯片"])
+        self.assertEqual(hot.match_keywords("AI 芯片", ["+AI+芯片+!招聘"]), ["+AI+芯片+!招聘"])
+        self.assertEqual(hot.match_keywords("AI 招聘", ["+AI+芯片+!招聘"]), [])
+        self.assertEqual(hot.match_keywords("GPT-4 发布", ["/GPT-?4/"]), ["/GPT-?4/"])
+        self.assertEqual(hot.match_keywords("GPT 发布", ["/GPT-?4/"]), [])
+        rules = hot.resolve_watch("AI, !招聘, +芯片+算力, /GPT-4/, /a,b/")
+        self.assertIn("!招聘", rules)
+        self.assertIn("+芯片+算力", rules)
+        self.assertIn("/GPT-4/", rules)
+        self.assertIn("/a,b/", rules)
+
+    def test_rss_feeds_merge_sort_and_dedupe(self):
+        from unittest.mock import patch
+        rss = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<rss version="2.0"><channel><title>Feed A</title>'
+            '<item><title>Old</title><link>https://a.example/old</link>'
+            '<pubDate>Mon, 22 Dec 2026 08:00:00 +0000</pubDate><description>old</description></item>'
+            '<item><title>New</title><link>https://a.example/new</link>'
+            '<pubDate>Tue, 23 Dec 2026 08:00:00 +0000</pubDate></item>'
+            '<item><title>New duplicate</title><link>https://a.example/new</link>'
+            '<pubDate>Tue, 23 Dec 2026 07:00:00 +0000</pubDate></item>'
+            '</channel></rss>'
+        )
+        atom = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<feed xmlns="http://www.w3.org/2005/Atom"><title>Feed B</title>'
+            '<entry><title>Atom Newest</title><link rel="alternate" href="/post/1"/>'
+            '<updated>2026-12-23T10:00:00Z</updated><summary>atom summary</summary></entry>'
+            '</feed>'
+        )
+        def fake_http_text(url, *_args, **_kwargs):
+            if "b.example" in url:
+                return atom
+            if "c.example" in url:
+                raise hot.FetchError("HTTP 500 from c.example", code="http_500")
+            return rss
+
+        old_feeds, old_file = hot._RSS_FEEDS, hot._RSS_FILE
+        try:
+            hot.set_rss_config(
+                ["https://a.example/rss", "https://b.example/atom", "https://c.example/broken"], None
+            )
+            with patch.object(hot, "http_text", side_effect=fake_http_text):
+                items, backend = hot.hot_rss(10, "US", 5)
+        finally:
+            hot._RSS_FEEDS, hot._RSS_FILE = old_feeds, old_file
+        self.assertEqual(backend, "rss_atom_custom_feeds")
+        self.assertEqual([i["title"] for i in items], ["Atom Newest", "New", "Old"])
+        self.assertEqual(items[0]["url"], "https://b.example/post/1")
+        self.assertEqual(items[0]["heat_label"], "Feed B")
+        self.assertEqual(items[1]["heat_label"], "Feed A")
+
+    def test_rss_file_and_missing_config(self):
+        tmp = tempfile.mkdtemp(prefix="social-hot-rss-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "feeds.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("# comment\nMy Feed | https://example.com/rss\nhttps://example.org/atom\n")
+        old_feeds, old_file = hot._RSS_FEEDS, hot._RSS_FILE
+        try:
+            hot.set_rss_config(None, path)
+            self.assertEqual(hot.rss_feeds(), [
+                ("My Feed", "https://example.com/rss"),
+                ("", "https://example.org/atom"),
+            ])
+            self.assertTrue(hot.rss_configured())
+            hot.set_rss_config(None, os.path.join(tmp, "missing.txt"))
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.hot_rss(5, "US", 5)
+            self.assertEqual(ctx.exception.code, "missing_config")
+        finally:
+            hot._RSS_FEEDS, hot._RSS_FILE = old_feeds, old_file
+
+    def test_default_slugs_include_rss_only_when_configured(self):
+        tmp = tempfile.mkdtemp(prefix="social-hot-rssdir-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        old_feeds, old_file = hot._RSS_FEEDS, hot._RSS_FILE
+        old_defaults = hot._RSS_DEFAULT_FILES
+        old_env = os.environ.pop("SOCIAL_HOT_RSS_FEEDS", None)
+        try:
+            hot._RSS_DEFAULT_FILES = ()
+            hot.set_rss_config([], "")
+            self.assertNotIn("rss", hot.fetch_default_slugs())
+            self.assertNotIn("rss", hot.default_slugs_for_dir(tmp))
+            os.makedirs(os.path.join(tmp, "rss"))
+            self.assertIn("rss", hot.default_slugs_for_dir(tmp))
+            hot.set_rss_config(["https://example.com/rss"], None)
+            self.assertIn("rss", hot.fetch_default_slugs())
+        finally:
+            hot._RSS_FEEDS, hot._RSS_FILE = old_feeds, old_file
+            hot._RSS_DEFAULT_FILES = old_defaults
+            if old_env is not None:
+                os.environ["SOCIAL_HOT_RSS_FEEDS"] = old_env
 
 
 if __name__ == "__main__":

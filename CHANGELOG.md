@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0 (2026-12-23)
+
+- Added the **`rss`** platform for custom RSS 2.0 / Atom / RDF feeds: `fetch rss --rss-feed URL` (repeatable), `fetch rss --rss-file FILE`, `SOCIAL_HOT_RSS_FEEDS` (comma/newline separated), or a default `rss-feeds.txt` in the working directory / `~/.config/social-hot/rss-feeds.txt`; lines are `URL` or `Name | URL`, `#` starts a comment
+- Multiple feeds are fetched concurrently, merged, sorted newest-first by publish time and de-duplicated by normalized URL; each item keeps its source name as the heat label plus author, summary and categories; a broken feed is skipped, and only an all-failed run raises an error (first feed's `error_code`)
+- `fetch all` and `doctor --live` include `rss` automatically only when feeds are configured (or passed via `--rss-feed` / `--rss-file`); `diff` / `trend` / `brief` include it when the snapshot directory has an `rss/` subdirectory; `platforms` and explicit `--platform all` list all 21 sources; `--proxy auto` routes `rss` through the `intl` scope
+- `schedule install --rss-file FILE` embeds the absolute `--rss-file` path into the scheduled fetch command (and `--rss-file` / `--rss-feed` are also accepted by `fetch` and `doctor --live`)
+- **Advanced watch-rule syntax** (inspired by TrendRadar): `!term` excludes globally, `+term1+term2` requires all terms, `/regex/` matches a regular expression; rules combine (e.g. `+AI+芯片+!招聘`), commas inside `/.../` are preserved, and the per-rule length cap is raised from 40 to 80 chars
+- The same rule engine is implemented in the HTML page's inline JavaScript, so keywords and rules typed in the browser behave exactly like `--watch`; the watch input placeholder and data notes explain the syntax in both languages
+- Docs updated for 21 sources (16 key-free + 1 custom RSS + 4 advanced) and the rule syntax; offline tests grow to 145 (+4 `RssAndRuleTests`) and pass on Python 3.9 and 3.13
+
 ## 0.12.0 (2026-12-23)
 
 - Added 8 more international mainstream platforms (total 20): **Google Trends** (daily search trends by `--region`), **Hacker News** (front-page stories ranked by points), **GitHub Trending** (daily repositories), **Bluesky** (trending topics), **Mastodon** (trending tags on mastodon.social), **Wikipedia** (most-viewed articles yesterday on English Wikipedia, non-article pages filtered), **App Store** (top free apps by `--region`) and **Steam** (top sellers by `--region`)
