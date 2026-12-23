@@ -49,7 +49,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -2066,9 +2066,257 @@ def _snapshot_dates(directory: str, platforms: Optional[List[str]] = None) -> Li
     return sorted(dates)
 
 
+# --------------------------------------------------------------------------- #
+# Brief intelligence: watchlist, tags, resonance verdicts, sentinel alerts
+# --------------------------------------------------------------------------- #
+
+WATCH_PRESETS: Dict[str, Tuple[str, List[str]]] = {
+    "ai": ("AI 与人工智能", ["AI", "人工智能", "大模型", "智能体", "Agent", "算力"]),
+    "policy": ("政策监管", ["政策", "监管", "国务院", "央行", "发改委", "法规", "关税"]),
+    "finance": ("财经商业", ["融资", "收购", "上市", "IPO", "股价", "财报", "市值"]),
+    "tech": ("科技与产业", ["芯片", "半导体", "机器人", "新能源", "固态电池", "量子"]),
+}
+_WATCH_SPLIT_RE = re.compile(r"[,，、;；\n]+")
+_MAX_WATCH_KEYWORDS = 30
+_MAX_WATCH_LEN = 40
+
+TAG_RULES: List[Tuple[str, List[str]]] = [
+    ("政策监管", ["政策", "监管", "国务院", "央行", "发改委", "关税", "制裁", "条例", "处罚", "立案", "法院", "违法"]),
+    ("财经商业", ["融资", "收购", "上市", "IPO", "股价", "股市", "A股", "港股", "美股", "财报", "营收", "市值", "利率", "银行", "估值"]),
+    ("科技AI", ["AI", "人工智能", "大模型", "智能体", "Agent", "算力", "芯片", "半导体", "开源", "算法", "机器人", "英伟达", "华为"]),
+    ("汽车出行", ["汽车", "新能源车", "电动车", "比亚迪", "特斯拉", "车企", "电池", "充电", "智驾", "自动驾驶"]),
+    ("国际局势", ["美国", "俄罗斯", "乌克兰", "以色列", "伊朗", "中东", "欧盟", "日本", "朝鲜", "台海", "北约", "特朗普"]),
+    ("社会民生", ["高考", "考研", "学校", "医院", "医保", "就业", "房价", "楼市", "台风", "暴雨", "地震", "火灾", "事故", "警方"]),
+    ("文体娱乐", ["电影", "票房", "电视剧", "综艺", "明星", "演唱会", "游戏", "电竞", "足球", "篮球", "世界杯", "冠军", "NBA"]),
+    ("生活消费", ["消费", "奶茶", "餐饮", "旅游", "酒店", "机票", "外卖", "电商", "降价", "涨价", "品牌"]),
+]
+TAG_NAMES: List[str] = [name for name, _kws in TAG_RULES]
+_KW_CACHE: Dict[str, Any] = {}
+
+
+def _kw_re(keyword: str):
+    """Compile a keyword matcher: ASCII keywords respect word edges (so "AI" doesn't hit "said"),
+    while CJK keywords match as plain substrings."""
+    if keyword in _KW_CACHE:
+        return _KW_CACHE[keyword]
+    kw = keyword.strip()
+    first_word = bool(kw) and (kw[0].isalnum() and kw[0].isascii() or kw[0] == "_")
+    last_word = bool(kw) and (kw[-1].isalnum() and kw[-1].isascii() or kw[-1] == "_")
+    pre = r"(?:^|[^A-Za-z0-9_])" if first_word else ""
+    post = r"(?![A-Za-z0-9_])" if last_word else ""
+    pat = re.compile(pre + re.escape(kw) + post, re.IGNORECASE)
+    _KW_CACHE[keyword] = pat
+    return pat
+
+
+def match_keywords(text: Any, keywords: List[str]) -> List[str]:
+    t = str(text or "")
+    if not t or not keywords:
+        return []
+    return [kw for kw in keywords if kw and _kw_re(kw).search(t)]
+
+
+def resolve_watch(watch: Any = None, watch_packs: Any = None) -> List[str]:
+    """Build an ordered, de-duplicated keyword list from custom input + preset packs.
+
+    ``watch`` accepts a comma-separated string or list of strings; ``watch_packs``
+    accepts preset keys (``ai`` / ``policy`` / ``finance`` / ``tech``) or ``all``.
+    """
+    raw_watch: List[str] = []
+    if isinstance(watch, str):
+        raw_watch = _WATCH_SPLIT_RE.split(watch)
+    elif isinstance(watch, (list, tuple, set)):
+        for item in watch:
+            raw_watch.extend(_WATCH_SPLIT_RE.split(str(item)))
+
+    packs: List[str] = []
+    if isinstance(watch_packs, str):
+        packs = [p.strip().lower() for p in _WATCH_SPLIT_RE.split(watch_packs) if p.strip()]
+    elif isinstance(watch_packs, (list, tuple, set)):
+        for item in watch_packs:
+            packs.extend(p.strip().lower() for p in _WATCH_SPLIT_RE.split(str(item)) if p.strip())
+    if "all" in packs:
+        packs = list(WATCH_PRESETS.keys())
+    for p in packs:
+        if p not in WATCH_PRESETS:
+            raise ValueError(f"unknown watch preset '{p}', choose from: {', '.join(list(WATCH_PRESETS) + ['all'])}")
+
+    ordered: List[Tuple[str, str]] = []  # (dedupe key, display keyword)
+    seen = set()
+    for text in raw_watch:
+        kw = re.sub(r"\s+", " ", str(text or "").strip())[:_MAX_WATCH_LEN]
+        if kw and kw.lower() not in seen:
+            seen.add(kw.lower())
+            ordered.append(("w", kw))
+    for p in packs:
+        for kw in WATCH_PRESETS[p][1]:
+            if kw.lower() not in seen:
+                seen.add(kw.lower())
+                ordered.append(("p", kw))
+    return [kw for _src, kw in ordered[:_MAX_WATCH_KEYWORDS]]
+
+
+def classify_tags(title: Any, limit: int = 3) -> List[str]:
+    """Assign up to ``limit`` domain tags to a title by keyword rules."""
+    text = str(title or "")
+    if not text:
+        return []
+    scored = []
+    for idx, (tag, kws) in enumerate(TAG_RULES):
+        hits = len(set(m.lower() for m in match_keywords(text, kws)))
+        if hits:
+            scored.append((-hits, idx, tag))
+    scored.sort()
+    return [tag for _neg, _idx, tag in scored[:max(1, int(limit))]]
+
+
+def _best_members_by_platform(members: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    best: Dict[str, Dict[str, Any]] = {}
+    for m in members:
+        best.setdefault(m["platform"], m)
+    return best
+
+
+def cross_verdict(topic: str, members: List[Dict[str, Any]], times: Dict[str, str]) -> str:
+    """One-sentence resonance conclusion for a cross-platform cluster."""
+    best = _best_members_by_platform(members)
+    # Sort chronologically when timestamps parse; platforms without time come last.
+    slugs = sorted(best.keys(), key=lambda s: (0 if times.get(s) and _parse_iso(times.get(s)) else 1,
+                                               _iso_ts(times.get(s))))
+    first, last = slugs[0], slugs[-1]
+    m_first, m_last = best[first], best[last]
+    names_preview = "、".join(f"{best[s]['name']} #{best[s].get('rank')}" for s in slugs[:4])
+    if len(slugs) > 4:
+        names_preview += f" 等 {len(slugs)} 个平台"
+    t0, t1 = _parse_iso(times.get(first)), _parse_iso(times.get(last))
+    if t0 and t1 and (t1 - t0).total_seconds() >= 600:
+        span = _fmt_span(int(round((t1 - t0).total_seconds() / 60)))
+        return (f"{topic} 在 {len(slugs)} 个平台共振：最早在 {m_first['name']} #{m_first.get('rank')} "
+                f"出现（{_short_time(times.get(first))}），跨 {span} 扩散至 {m_last['name']} #{m_last.get('rank')}")
+    return f"{topic} 在 {len(slugs)} 个平台同步上榜（{names_preview}），属跨平台共振热点"
+
+
+def diffusion_verdict(c: Dict[str, Any]) -> str:
+    order = c.get("order") or []
+    if not order:
+        return ""
+    first, last = order[0], order[-1]
+    if c.get("span_minutes") and c["span_minutes"] >= 1 and len(order) >= 2:
+        return (f"扩散起点为 {first['name']} #{first.get('rank')}（{_short_time(first.get('first_seen'))}），"
+                f"{_fmt_span(c['span_minutes'])} 后到达 {last['name']} #{last.get('rank')}，共 {c.get('platform_count')} 个平台")
+    return f"{c.get('platform_count')} 个平台在同一时间窗口内先后上榜，起点为 {first['name']} #{first.get('rank')}"
+
+
+def _iso_ts(text: Any) -> float:
+    dt = _parse_iso(str(text or ""))
+    return dt.timestamp() if dt else 0.0
+
+
+def _item_tags(it: Dict[str, Any]) -> List[str]:
+    tags = it.get("tags")
+    return list(tags) if isinstance(tags, list) else classify_tags(it.get("title"))
+
+
+def collect_watch_items(platforms: List[Dict[str, Any]], keywords: List[str]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if not keywords:
+        return out
+    for r in platforms:
+        for it in r.get("items") or []:
+            matched = match_keywords(it.get("title"), keywords)
+            if matched:
+                out.append({
+                    "platform": r["platform"], "name": r["name"], "rank": it.get("rank"),
+                    "title": it.get("title") or "", "url": it.get("url"),
+                    "heat_label": it.get("heat_label"), "tags": _item_tags(it),
+                    "matched": matched,
+                })
+    order = {slug: i for i, slug in enumerate(PLATFORM_ORDER)}
+    out.sort(key=lambda x: (-len(x["matched"]), x["rank"] if isinstance(x.get("rank"), int) else 999,
+                            order.get(x["platform"], 99)))
+    return out
+
+
+def build_alerts(data: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Sentinel alerts: platform coverage, abnormal list churn, heat/rank surges."""
+    alerts: List[Dict[str, str]] = []
+    s = data["summary"]
+    missing = data.get("missing") or []
+    if missing:
+        names = "、".join(m["name"] for m in missing)
+        alerts.append({"level": "info", "kind": "missing_platforms",
+                       "text": f"未覆盖 {len(missing)} 个平台（{names}），可用 doctor --live 查看原因"})
+    ok_changes = [r for r in (data.get("changes") or []) if r.get("status") == "ok"]
+    compared_total = 0
+    new_total = 0
+    high_platforms: List[str] = []
+    for r in ok_changes:
+        d = r.get("depth") or {}
+        compared = d.get("compared")
+        if not isinstance(compared, int) or compared <= 0:
+            continue
+        n_new = len(r.get("new") or [])
+        compared_total += compared
+        new_total += n_new
+        if compared >= 3 and n_new / compared >= 0.8:
+            high_platforms.append(f"{r['name']}（新 {n_new}/{compared}）")
+    if compared_total >= 20 and new_total / compared_total >= 0.5:
+        pct = round(new_total / compared_total * 100, 1)
+        extra = f"；换榜率 ≥80% 的平台：{'、'.join(high_platforms[:5])}" if high_platforms else ""
+        alerts.append({"level": "warn", "kind": "churn_high",
+                       "text": f"榜单剧烈换血：全站新上榜 {new_total}/{compared_total}（{pct}%）{extra}"})
+    elif high_platforms:
+        alerts.append({"level": "info", "kind": "churn_platform",
+                       "text": f"部分平台换榜率偏高：{'、'.join(high_platforms[:5])}"})
+
+    surges = []
+    for r in data.get("trend", {}).get("platforms", []):
+        for p in r.get("rising") or []:
+            if p.get("basis") == "heat" and (p.get("heat_growth_pct") or 0) >= 100:
+                surges.append((p.get("heat_growth_pct") or 0, r["name"], p))
+    surges.sort(key=lambda x: -x[0])
+    if surges:
+        parts = [f"{name}「{p['title']}」热度 +{p['heat_growth_pct']}%（{_fmt_span(p.get('span_minutes'))}）"
+                 for _pct, name, p in surges[:3]]
+        alerts.append({"level": "warn", "kind": "heat_surge", "text": "热度翻倍：" + "；".join(parts)})
+    return alerts
+
+
+def _audit_proxy_flag(slug: str) -> bool:
+    try:
+        return bool(proxy_for(slug))
+    except Exception:
+        return False
+
+
+def append_audit_log(path: str, results: List[Dict[str, Any]]) -> str:
+    """Append JSONL audit records for fetch results (no URLs, proxy URLs or error text that may hold credentials)."""
+    full = os.path.abspath(os.path.expanduser(path))
+    parent = os.path.dirname(full)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(full, "a", encoding="utf-8") as fh:
+        for r in results:
+            slug = str(r.get("platform") or "")
+            rec = {
+                "ts": now_iso(),
+                "platform": slug,
+                "status": r.get("status"),
+                "count": r.get("count", 0),
+                "backend": r.get("backend"),
+                "error_code": r.get("error_code"),
+                "latency_ms": r.get("latency_ms"),
+                "proxied": _audit_proxy_flag(slug),
+                "version": __version__,
+            }
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return full
+
+
 def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
                     platforms: Optional[List[str]] = None,
-                    title: Optional[str] = None) -> Dict[str, Any]:
+                    title: Optional[str] = None,
+                    watch: Any = None, watch_packs: Any = None) -> Dict[str, Any]:
     """Build a daily brief from the latest snapshot of each platform on ``date``."""
     root = os.path.abspath(os.path.expanduser(directory))
     slugs = platforms or PLATFORM_ORDER
@@ -2108,11 +2356,19 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
         for it in r.get("items") or []:
             if isinstance(it, dict):
                 it["rank_history"] = history.get(_item_key(it), [])
+                it["tags"] = classify_tags(it.get("title"))
 
+    watch_keywords = resolve_watch(watch, watch_packs)
     data_at = max((str(r.get("snapshot_at") or "") for r in latest_results), default="") or None
+    times_map = {r["platform"]: str(r.get("snapshot_at") or "") for r in latest_results}
     cross = cluster_topics(latest_results)
+    for c in cross:
+        c["verdict"] = cross_verdict(c["topic"], c["members"], times_map)
     changes = diff_snapshots(directory, slugs, compare_to="prev", as_of=date_key)
     trend = trend_snapshots(directory, slugs, window=20, as_of=date_key, top=top)
+    diffusion_rows = trend["diffusion"]
+    for c in diffusion_rows:
+        c["verdict"] = diffusion_verdict(c)
     change_rows = changes["platforms"]
     ok_changes = [r for r in change_rows if r["status"] == "ok"]
     summary = {
@@ -2128,7 +2384,7 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
         "rising_items": trend["summary"]["rising_items"],
         "diffusion_topics": trend["summary"]["diffusion_topics"],
     }
-    return {
+    result_data = {
         "generated_at": now_iso(),
         "title": title or f"每日热点简报 · {date_display}",
         "date": date_display,
@@ -2136,12 +2392,15 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
         "dir": root,
         "top": top,
         "summary": summary,
+        "watch": watch_keywords,
         "missing": missing,
         "cross_platform": cross,
         "changes": change_rows,
-        "trend": {"platforms": trend["platforms"], "diffusion": trend["diffusion"]},
+        "trend": {"platforms": trend["platforms"], "diffusion": diffusion_rows},
         "platforms": latest_results,
     }
+    result_data["alerts"] = build_alerts(result_data)
+    return result_data
 
 
 def render_brief_md(data: Dict[str, Any]) -> str:
@@ -2156,6 +2415,32 @@ def render_brief_md(data: Dict[str, Any]) -> str:
         f" | 排名变化 {s['moved_items']} | 持续在榜 {s['persistent_items']} | 上升 {s['rising_items']}"
         f" | 跨平台扩散 {s['diffusion_topics']} 组",
         "",
+    ]
+    watch_keywords = data.get("watch") or []
+    if watch_keywords:
+        lines += ["## 重点关注（关注词命中）", "",
+                  "- 关注词：" + "、".join(watch_keywords), ""]
+        hits = collect_watch_items(data.get("platforms") or [], watch_keywords)
+        if hits:
+            for h in hits[:20]:
+                matched_str = "、".join(h["matched"])
+                line = f"- **{h['name']}** #{h['rank']} {h['title']}（命中：{matched_str}）"
+                if h.get("heat_label"):
+                    line += f" [{h['heat_label']}]"
+                if h.get("url"):
+                    line += f" <{h['url']}>"
+                lines.append(line)
+        else:
+            lines.append("- 当日榜单未命中关注词。")
+        lines.append("")
+    alerts = data.get("alerts") or []
+    if alerts:
+        lines += ["## 数据哨兵", ""]
+        for a in alerts:
+            label = "预警" if a.get("level") == "warn" else "提示"
+            lines.append(f"- [{label}] {a.get('text')}")
+        lines.append("")
+    lines += [
         "## 一、跨平台热议话题",
         "",
     ]
@@ -2167,6 +2452,8 @@ def render_brief_md(data: Dict[str, Any]) -> str:
                 best.setdefault(m["platform"], m)
             tags = "、".join(f"{m['name']} #{m['rank']}" for m in best.values())
             lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台：{tags}")
+            if c.get("verdict"):
+                lines.append(f"   - 结论：{c['verdict']}")
             for m in c["members"]:
                 line = f"   - {m['name']} #{m['rank']}：{m['title']}"
                 if m.get("heat_label"):
@@ -2212,6 +2499,8 @@ def render_brief_md(data: Dict[str, Any]) -> str:
         for idx, c in enumerate(diffusion, 1):
             chain = " → ".join(f"{o['name']}（{_short_time(o['first_seen'])}）" for o in c["order"])
             lines.append(f"{idx}. **{c['topic']}** — {c['platform_count']} 平台，跨 {_fmt_span(c['span_minutes'])}：{chain}")
+            if c.get("verdict"):
+                lines.append(f"   - 结论：{c['verdict']}")
     else:
         lines.append("- 窗口内无跨平台扩散话题。")
 
@@ -2368,6 +2657,40 @@ nav.dates .archive-tag{font-size:11.5px;padding:1px 8px;border-radius:999px;back
 section{scroll-margin-top:64px}
 footer{margin-top:36px;padding-top:14px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
 @media (max-width:600px){.wrap{padding:18px 14px 40px}h1{font-size:21px}.toolbar{position:static}.toolbar input[type="search"]{flex-basis:100%}.result-count{margin-left:0}}
+.verdict{font-size:13px;color:var(--fg);background:var(--bg);border-left:3px solid var(--accent);padding:6px 10px;border-radius:0 8px 8px 0;margin:6px 0 10px}
+.tagbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:8px 0 0;font-size:12px}
+.tagbar-label{color:var(--muted);margin-right:2px}
+.tag-chip,.wp-btn{font:inherit;font-size:12px;color:var(--muted);background:var(--chip);border:1px solid var(--line);border-radius:999px;padding:2px 10px;cursor:pointer}
+.tag-chip:hover,.wp-btn:hover{color:var(--accent);border-color:var(--accent)}
+.tag-chip.on{background:var(--accent);border-color:var(--accent);color:#fff}
+#only-notes[aria-pressed="true"]{background:var(--accent-soft);color:var(--accent);border-color:var(--accent)}
+.alert{padding:9px 14px;border-radius:12px;font-size:13px;margin-bottom:8px;border:1px solid var(--line);background:var(--card)}
+.alert.warn{border-color:var(--warn);background:var(--warn-soft);color:var(--warn)}
+.alert.info{color:var(--fg)}
+.watch-panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 16px;margin-bottom:12px}
+.kw-chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.kw-chips:empty{display:none}
+.kw-chip{display:inline-flex;align-items:center;gap:4px;background:var(--accent-soft);color:var(--accent);border-radius:999px;padding:2px 6px 2px 10px;font-size:12.5px}
+.kw-x{border:none;background:transparent;color:inherit;cursor:pointer;font-size:14px;line-height:1;padding:0 2px}
+.watch-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.watch-controls input[type="text"]{flex:1 1 220px;font:inherit;font-size:13.5px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:5px 10px}
+.watch-controls button{font:inherit;font-size:12.5px;cursor:pointer;color:var(--muted);background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:5px 12px}
+.watch-controls button:hover{color:var(--accent);border-color:var(--accent)}
+.watch-presets{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}
+.wp-label{color:var(--muted);font-size:12px;margin-right:2px}
+ul.watch-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.watch-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 12px;font-size:13.5px}
+.w-plat{font-size:12px;color:var(--accent);font-weight:600}
+.w-rank{color:var(--muted);font-size:12.5px}
+.w-kws{display:inline-flex;gap:4px;flex-wrap:wrap}
+.kw-tag{font-size:11px;background:var(--ok-soft);color:var(--ok);border-radius:5px;padding:0 5px}
+.w-tags{font-size:11px;color:var(--muted);background:var(--chip);border-radius:5px;padding:0 5px}
+.wl-badge{display:inline-block;font-size:11px;background:var(--ok-soft);color:var(--ok);border-radius:5px;padding:0 5px;margin-left:6px}
+.note-btn{font:inherit;font-size:11px;color:var(--muted);background:var(--chip);border:1px solid var(--line);border-radius:5px;padding:0 6px;margin-left:6px;cursor:pointer;vertical-align:baseline}
+.note-btn:hover{color:var(--accent);border-color:var(--accent)}
+.note-btn.has-note{background:var(--warn-soft);color:var(--warn);border-color:var(--warn)}
+.note-box{flex-basis:100%;margin:4px 0 2px}
+.note-box textarea{width:100%;font:inherit;font-size:12.5px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:5px 8px}
 """
 
 _ARCHIVE_CSS = """
@@ -2479,32 +2802,67 @@ _BRIEF_JS = r"""
   var DATE = __DATE__;
   var STALE_HOURS = __STALE_HOURS__;
   var IS_ARCHIVE = __ARCHIVE__;
+  var INITIAL_WATCH = __INITIAL_WATCH__;
+  var TAG_NAMES = __TAG_NAMES__;
   var KEY = "social-hot:" + DATE;
+  var WATCH_KEY = "social-hot:watch:v1";
+  var NOTES_KEY = "social-hot:notes:v1";
+
   var qEl = document.getElementById("q");
   var platEl = document.getElementById("platform");
   var countEl = document.getElementById("result-count");
   var emptyEl = document.getElementById("filter-empty");
   var toolbar = document.getElementById("toolbar");
+  var tagbar = document.getElementById("tagbar");
   if (toolbar) toolbar.hidden = false;
+  if (tagbar) tagbar.hidden = false;
 
-  function loadState() {
-    try { return JSON.parse(sessionStorage.getItem(KEY) || "{}") || {}; } catch (e) { return {}; }
-  }
-  function saveState() {
+  function loadJSON(storage, key, fallback) {
     try {
-      sessionStorage.setItem(KEY, JSON.stringify({
-        q: qEl ? qEl.value : "", p: platEl ? platEl.value : "",
-        y: window.scrollY || window.pageYOffset || 0, g: GENERATED
-      }));
-    } catch (e) {}
+      var raw = storage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch (e) { return fallback; }
   }
-  var state = loadState();
+  function saveJSON(storage, key, value) {
+    try { storage.setItem(key, JSON.stringify(value)); } catch (e) {}
+  }
+
+  var state = loadJSON(sessionStorage, KEY, {}) || {};
+  var activeTags = Object.prototype.toString.call(state.t) === "[object Array]" ? state.t : [];
+  var onlyNotes = !!state.n;
+  var notes = loadJSON(localStorage, NOTES_KEY, {}) || {};
+
+  // Embedded watch item dataset (server-rendered JSON, <script type="application/json">).
+  var WDATA = { presets: {}, items: [] };
+  try {
+    var wEl = document.getElementById("watch-data");
+    if (wEl) WDATA = JSON.parse(wEl.textContent || "{}") || { presets: {}, items: [] };
+  } catch (e) {}
+  var watchKws = INITIAL_WATCH.slice();
+  var savedKws = loadJSON(localStorage, WATCH_KEY, null);
+  if (Object.prototype.toString.call(savedKws) === "[object Array]") {
+    watchKws = savedKws.filter(function (k) { return typeof k === "string" && k.trim(); });
+  }
+
+  function saveState() {
+    saveJSON(sessionStorage, KEY, {
+      q: qEl ? qEl.value : "", p: platEl ? platEl.value : "",
+      t: activeTags, n: onlyNotes,
+      y: window.scrollY || window.pageYOffset || 0, g: GENERATED
+    });
+  }
+
+  function noteFor(el) {
+    var k = el.getAttribute("data-note-key");
+    var rec = k && notes[k];
+    return rec && rec.t ? String(rec.t).trim() : "";
+  }
 
   function applyFilters() {
     if (!qEl || !platEl) return;
     var q = (qEl.value || "").trim().toLowerCase();
     var plat = platEl.value || "";
-    var active = !!(q || plat);
+    var active = !!(q || plat || activeTags.length || onlyNotes);
     var shown = 0, total = 0;
     var items = document.querySelectorAll(".filter-item");
     for (var i = 0; i < items.length; i++) {
@@ -2515,7 +2873,16 @@ _BRIEF_JS = r"""
       var platOk = !plat || plats.indexOf(plat) !== -1;
       var hay = ((group && group.getAttribute("data-search")) || "") + " " + (el.getAttribute("data-search") || "");
       var textOk = !q || hay.toLowerCase().indexOf(q) !== -1;
-      var vis = platOk && textOk;
+      var tagOk = true;
+      if (activeTags.length) {
+        var tags = (el.getAttribute("data-tags") || "").split(",");
+        tagOk = false;
+        for (var a = 0; a < activeTags.length; a++) {
+          if (tags.indexOf(activeTags[a]) !== -1) { tagOk = true; break; }
+        }
+      }
+      var noteOk = !onlyNotes || !!noteFor(el);
+      var vis = platOk && textOk && tagOk && noteOk;
       el.hidden = !vis;
       if (vis) shown++;
     }
@@ -2527,8 +2894,6 @@ _BRIEF_JS = r"""
       for (var k = 0; k < its.length; k++) { if (!its[k].hidden) { any = true; break; } }
       grp.hidden = !any;
       if (!any) { for (var m = 0; m < its.length; m++) its[m].hidden = true; }
-      // Change groups are <details>: reveal matches while filtering, otherwise
-      // fall back to their default state (big lists start collapsed).
       if (grp.tagName === "DETAILS") grp.open = any && (active || grp.getAttribute("data-open") === "1");
     }
     if (countEl) countEl.textContent = active ? ("显示 " + shown + " / " + total + " 条") : "";
@@ -2538,8 +2903,22 @@ _BRIEF_JS = r"""
   function resetFilters() {
     if (qEl) qEl.value = "";
     if (platEl) platEl.value = "";
+    activeTags = [];
+    onlyNotes = false;
+    var onlyBtn = document.getElementById("only-notes");
+    if (onlyBtn) onlyBtn.setAttribute("aria-pressed", "false");
+    syncTagChips();
     applyFilters();
     saveState();
+  }
+
+  function syncTagChips() {
+    var chips = document.querySelectorAll(".tag-chip");
+    for (var i = 0; i < chips.length; i++) {
+      var on = activeTags.indexOf(chips[i].getAttribute("data-tag")) !== -1;
+      chips[i].classList.toggle("on", on);
+      chips[i].setAttribute("aria-pressed", on ? "true" : "false");
+    }
   }
 
   if (qEl && platEl) {
@@ -2549,10 +2928,311 @@ _BRIEF_JS = r"""
     if (clearBtn) clearBtn.addEventListener("click", resetFilters);
     qEl.addEventListener("input", function () { applyFilters(); saveState(); });
     platEl.addEventListener("change", function () { applyFilters(); saveState(); });
-    applyFilters();
-    if (state.g === GENERATED && state.y) {
-      try { window.scrollTo(0, state.y); } catch (e) {}
+  }
+  var tagChips = document.querySelectorAll(".tag-chip");
+  for (var ti = 0; ti < tagChips.length; ti++) {
+    tagChips[ti].addEventListener("click", function () {
+      var t = this.getAttribute("data-tag");
+      var idx = activeTags.indexOf(t);
+      if (idx === -1) activeTags.push(t); else activeTags.splice(idx, 1);
+      syncTagChips();
+      applyFilters();
+      saveState();
+    });
+  }
+  var onlyBtn = document.getElementById("only-notes");
+  if (onlyBtn) {
+    onlyBtn.setAttribute("aria-pressed", onlyNotes ? "true" : "false");
+    onlyBtn.addEventListener("click", function () {
+      onlyNotes = !onlyNotes;
+      onlyBtn.setAttribute("aria-pressed", onlyNotes ? "true" : "false");
+      applyFilters();
+      saveState();
+    });
+  }
+
+  // ---- Human annotations (localStorage, exportable as Markdown) ----
+  function saveNotes() { saveJSON(localStorage, NOTES_KEY, notes); }
+
+  function exportNotes() {
+    var lines = ["# 热点批注 · " + DATE, ""];
+    var count = 0;
+    var keys = Object.keys(notes).sort();
+    for (var i = 0; i < keys.length; i++) {
+      var rec = notes[keys[i]];
+      if (!rec || rec.date !== DATE || !String(rec.t || "").trim()) continue;
+      count++;
+      lines.push("- " + (rec.title || keys[i]) + (rec.platform ? "（" + rec.platform + "）" : ""));
+      lines.push("  - 批注：" + String(rec.t).trim().replace(/\n+/g, " / "));
+      lines.push("  - 记录时间：" + (rec.ts || ""));
     }
+    if (!count) { lines.push("暂无本日批注。"); }
+    lines.push("");
+    try {
+      var blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = "social-hot-notes-" + DATE + ".md";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    } catch (e) {}
+  }
+  var exportBtn = document.getElementById("export-notes");
+  if (exportBtn) exportBtn.addEventListener("click", exportNotes);
+
+  var noteItems = document.querySelectorAll(".filter-item[data-note-key]");
+  for (var ni = 0; ni < noteItems.length; ni++) {
+    (function (el) {
+      var host = el.tagName === "TR" ? (el.querySelector("td:last-child") || el) : el;
+      if (host.querySelector(".note-box")) return;
+      var key = el.getAttribute("data-note-key");
+      var rec = notes[key] || {};
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "note-btn" + (String(rec.t || "").trim() ? " has-note" : "");
+      btn.textContent = "批注";
+      btn.setAttribute("aria-label", "为「" + String(el.getAttribute("data-search") || "").slice(0, 30) + "」添加批注");
+      var box = document.createElement("div");
+      box.className = "note-box";
+      box.hidden = true;
+      var ta = document.createElement("textarea");
+      ta.rows = 2;
+      ta.placeholder = "记录判断或后续跟进…（自动保存在本机浏览器）";
+      ta.value = rec.t || "";
+      ta.addEventListener("input", function () {
+        var prev = notes[key] || {};
+        var titleLink = el.querySelector("a");
+        var title = prev.title || (titleLink ? titleLink.textContent : "");
+        var plat = prev.platform || el.getAttribute("data-platforms") || (el.querySelector("td") ? el.querySelector("td").textContent : "");
+        notes[key] = { t: ta.value, title: title, platform: plat, date: DATE, ts: new Date().toISOString() };
+        btn.classList.toggle("has-note", !!ta.value.trim());
+        saveNotes();
+        if (onlyNotes) applyFilters();
+      });
+      btn.addEventListener("click", function () {
+        box.hidden = !box.hidden;
+        if (!box.hidden) ta.focus();
+      });
+      box.appendChild(ta);
+      host.appendChild(btn);
+      host.appendChild(box);
+    })(noteItems[ni]);
+  }
+
+  // ---- Watchlist (custom keywords + preset packs) ----
+  function kwRe(kw) {
+    if (!kw) return null;
+    var esc = kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    var pre = /^[A-Za-z0-9_]/.test(kw) ? "(?:^|[^A-Za-z0-9_])" : "";
+    var post = /[A-Za-z0-9_]$/.test(kw) ? "(?![A-Za-z0-9_])" : "";
+    return new RegExp(pre + esc + post, "i");
+  }
+  function matchKws(text, kws) {
+    var out = [];
+    var t = String(text || "");
+    if (!t) return out;
+    for (var i = 0; i < kws.length; i++) {
+      var re = kwRe(kws[i]);
+      if (re && re.test(t)) out.push(kws[i]);
+    }
+    return out;
+  }
+  function addWatchKeyword(kw) {
+    var clean = String(kw || "").replace(/\s+/g, " ").trim().slice(0, 40);
+    if (!clean) return;
+    var lower = clean.toLowerCase();
+    for (var i = 0; i < watchKws.length; i++) {
+      if (watchKws[i].toLowerCase() === lower) return;
+    }
+    if (watchKws.length >= 30) return;
+    watchKws.push(clean);
+  }
+
+  function renderWatch() {
+    var chipsEl = document.getElementById("kw-chips");
+    var resultsEl = document.getElementById("watch-results");
+    var countLabel = document.getElementById("watch-count");
+    if (!chipsEl || !resultsEl) return;
+
+    chipsEl.textContent = "";
+    for (var i = 0; i < watchKws.length; i++) {
+      (function (kw) {
+        var chip = document.createElement("span");
+        chip.className = "kw-chip";
+        chip.appendChild(document.createTextNode(kw));
+        var x = document.createElement("button");
+        x.type = "button";
+        x.className = "kw-x";
+        x.textContent = "×";
+        x.setAttribute("aria-label", "移除关注词 " + kw);
+        x.addEventListener("click", function () {
+          watchKws = watchKws.filter(function (k) { return k !== kw; });
+          saveJSON(localStorage, WATCH_KEY, watchKws);
+          renderWatch();
+        });
+        chip.appendChild(x);
+        chipsEl.appendChild(chip);
+      })(watchKws[i]);
+    }
+
+    // Highlight matching items in the regular lists too.
+    var badges = document.querySelectorAll(".filter-item .wl-badge");
+    for (var b = 0; b < badges.length; b++) {
+      var hostLi = badges[b].closest ? badges[b].closest(".filter-item") : null;
+      var hay = (hostLi && hostLi.getAttribute("data-search")) || "";
+      badges[b].hidden = !watchKws.length || !matchKws(hay, watchKws).length;
+    }
+
+    var hits = [];
+    if (watchKws.length) {
+      var pool = WDATA.items || [];
+      for (var j = 0; j < pool.length; j++) {
+        var it = pool[j];
+        var m = matchKws(it.t, watchKws);
+        if (m.length) {
+          hits.push({ it: it, m: m });
+        }
+      }
+      hits.sort(function (a, c) {
+        if (c.m.length !== a.m.length) return c.m.length - a.m.length;
+        return (a.it.r || 999) - (c.it.r || 999);
+      });
+    }
+
+    resultsEl.textContent = "";
+    if (countLabel) {
+      countLabel.textContent = watchKws.length
+        ? ("命中 " + hits.length + " 条 · 关注词 " + watchKws.length + " 个")
+        : "未设置关注词（可输入自定义词或点选下方预设）";
+    }
+    if (!watchKws.length) {
+      var p = document.createElement("p");
+      p.className = "empty";
+      p.textContent = "输入关注词或点击预设词包，多平台命中结果会集中显示在这里。";
+      resultsEl.appendChild(p);
+      return;
+    }
+    if (!hits.length) {
+      var p0 = document.createElement("p");
+      p0.className = "empty";
+      p0.textContent = "当前关注词未命中今日榜单。";
+      resultsEl.appendChild(p0);
+      return;
+    }
+
+    var ul = document.createElement("ul");
+    ul.className = "watch-list";
+    var cap = Math.min(hits.length, 60);
+    for (var k = 0; k < cap; k++) {
+      var h = hits[k];
+      var row = document.createElement("li");
+      row.className = "watch-row";
+      var platSpan = document.createElement("span");
+      platSpan.className = "w-plat";
+      platSpan.textContent = h.it.n || h.it.p;
+      var rankSpan = document.createElement("span");
+      rankSpan.className = "w-rank";
+      rankSpan.textContent = "#" + h.it.r;
+      row.appendChild(platSpan);
+      row.appendChild(rankSpan);
+      var url = String(h.it.u || "");
+      var titleNode;
+      if (/^https?:\/\//i.test(url)) {
+        titleNode = document.createElement("a");
+        titleNode.href = url;
+        titleNode.target = "_blank";
+        titleNode.rel = "noopener";
+        titleNode.textContent = h.it.t;
+      } else {
+        titleNode = document.createElement("span");
+        titleNode.textContent = h.it.t;
+      }
+      row.appendChild(titleNode);
+      if (h.it.h) {
+        var heatSpan = document.createElement("span");
+        heatSpan.className = "heat";
+        heatSpan.textContent = h.it.h;
+        row.appendChild(heatSpan);
+      }
+      var kwsSpan = document.createElement("span");
+      kwsSpan.className = "w-kws";
+      for (var mIdx = 0; mIdx < h.m.length; mIdx++) {
+        var kt = document.createElement("span");
+        kt.className = "kw-tag";
+        kt.textContent = h.m[mIdx];
+        kwsSpan.appendChild(kt);
+      }
+      row.appendChild(kwsSpan);
+      var tags = h.it.g || [];
+      for (var tIdx = 0; tIdx < tags.length; tIdx++) {
+        var tg = document.createElement("span");
+        tg.className = "w-tags";
+        tg.textContent = tags[tIdx];
+        row.appendChild(tg);
+      }
+      ul.appendChild(row);
+    }
+    resultsEl.appendChild(ul);
+    if (hits.length > cap) {
+      var more = document.createElement("p");
+      more.className = "note";
+      more.textContent = "共命中 " + hits.length + " 条，显示前 " + cap + " 条（按命中关键词数与排名排序）。";
+      resultsEl.appendChild(more);
+    }
+    saveJSON(localStorage, WATCH_KEY, watchKws);
+  }
+
+  var watchInput = document.getElementById("watch-input");
+  var watchAdd = document.getElementById("watch-add");
+  function commitWatchInput() {
+    if (!watchInput) return;
+    var raw = watchInput.value;
+    var parts = raw.split(/[,，、;；\n]+/);
+    for (var i = 0; i < parts.length; i++) addWatchKeyword(parts[i]);
+    watchInput.value = "";
+    renderWatch();
+  }
+  if (watchInput) {
+    watchInput.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); commitWatchInput(); }
+    });
+  }
+  if (watchAdd) watchAdd.addEventListener("click", commitWatchInput);
+  var watchClear = document.getElementById("watch-clear");
+  if (watchClear) watchClear.addEventListener("click", function () {
+    watchKws = [];
+    saveJSON(localStorage, WATCH_KEY, watchKws);
+    renderWatch();
+  });
+  var watchReset = document.getElementById("watch-reset");
+  if (watchReset) watchReset.addEventListener("click", function () {
+    watchKws = INITIAL_WATCH.slice();
+    try { localStorage.removeItem(WATCH_KEY); } catch (e) {}
+    renderWatch();
+  });
+  var packBtns = document.querySelectorAll(".wp-btn[data-pack]");
+  for (var pi = 0; pi < packBtns.length; pi++) {
+    packBtns[pi].addEventListener("click", function () {
+      var pack = this.getAttribute("data-pack");
+      var packsObj = WDATA.presets || {};
+      var keys = pack === "all" ? Object.keys(packsObj) : [pack];
+      for (var k = 0; k < keys.length; k++) {
+        var kws = packsObj[keys[k]] || [];
+        for (var j = 0; j < kws.length; j++) addWatchKeyword(kws[j]);
+      }
+      renderWatch();
+    });
+  }
+
+  // Initial filter / scroll / watch state
+  syncTagChips();
+  applyFilters();
+  renderWatch();
+  if (qEl && state.g === GENERATED && state.y) {
+    try { window.scrollTo(0, state.y); } catch (e) {}
   }
 
   document.addEventListener("keydown", function (ev) {
@@ -2620,6 +3300,88 @@ def _count_badge(shown: int, total: int, unit: str = "条") -> str:
     """Section count chip that makes truncation explicit ("显示 5 / 共 6 组")."""
     label = f"显示 {shown} / 共 {total} {unit}" if shown < total else f"共 {total} {unit}"
     return f'<span class="count">{_esc(label)}</span>'
+
+
+def _item_meta_attrs(title: Any) -> str:
+    """Extra data-* attributes on filter items for tag filtering and annotations."""
+    return (f' data-tags="{_esc(",".join(classify_tags(title)))}"'
+            f' data-note-key="{_esc(_item_key({"title": title})[:100])}"')
+
+
+def _json_for_script(value: Any) -> str:
+    """JSON literal safe to embed inside an inline <script> element."""
+    return json.dumps(value, ensure_ascii=False).replace("</", "<\\/")
+
+
+def _render_sentinel_html(data: Dict[str, Any]) -> str:
+    alerts = data.get("alerts") or []
+    if alerts:
+        body = "".join(
+            f'<div class="alert {_esc(a.get("level") or "info")}" role="status">{_esc(a.get("text"))}</div>'
+            for a in alerts
+        )
+        badge = f'<span class="count">{len(alerts)} 条信号</span>'
+    else:
+        body = '<p class="empty">平台覆盖与榜单波动未见异常信号。</p>'
+        badge = '<span class="count">正常</span>'
+    return f'<section id="sentinel"><h2>数据哨兵 {badge}</h2>{body}</section>\n'
+
+
+def _render_watch_html(data: Dict[str, Any]) -> Tuple[str, str]:
+    """Render the 重点关注 section and the JSON data island used by the browser editor."""
+    keywords = list(data.get("watch") or [])
+    preset_buttons = "".join(
+        f'<button type="button" class="wp-btn" data-pack="{_esc(key)}">{_esc(label)}</button>'
+        for key, (label, _kws) in WATCH_PRESETS.items()
+    ) + '<button type="button" class="wp-btn" data-pack="all">全部预设</button>'
+    kw_chips = "".join(f'<span class="kw-chip">{_esc(kw)}</span>' for kw in keywords)
+    hits = collect_watch_items(data.get("platforms") or [], keywords)
+    rows = []
+    for h in hits[:60]:
+        kws = "".join(f'<span class="kw-tag">{_esc(k)}</span>' for k in h["matched"])
+        tags = "".join(f'<span class="w-tags">{_esc(t)}</span>' for t in h.get("tags") or [])
+        heat = f'<span class="heat">{_esc(h["heat_label"])}</span>' if h.get("heat_label") else ""
+        rows.append(
+            f'<li class="watch-row"><span class="w-plat">{_esc(h["name"])}</span>'
+            f'<span class="w-rank">#{_esc(h["rank"])}</span>{_html_link(h["title"], h.get("url"))}'
+            f'{heat}<span class="w-kws">{kws}</span>{tags}</li>'
+        )
+    if not keywords:
+        results_html = '<p class="empty">尚未设置关注词：可输入自定义关键词，或点击预设词包（启用脚本后实时生效）。</p>'
+        count_text = "未设置关注词（可输入自定义词或点选下方预设）"
+    elif rows:
+        results_html = f'<ul class="watch-list">{"".join(rows)}</ul>'
+        count_text = f"命中 {len(hits)} 条 · 关注词 {len(keywords)} 个"
+    else:
+        results_html = '<p class="empty">当前关注词未命中今日榜单。</p>'
+        count_text = f"命中 0 条 · 关注词 {len(keywords)} 个"
+
+    island = {
+        "presets": {k: list(v[1]) for k, v in WATCH_PRESETS.items()},
+        "items": [
+            {"p": r["platform"], "n": r["name"], "r": it.get("rank"),
+             "t": it.get("title") or "", "u": it.get("url") if _safe_url(it.get("url")) else "",
+             "h": it.get("heat_label") or "", "g": _item_tags(it)}
+            for r in data.get("platforms") or [] for it in (r.get("items") or []) if isinstance(it, dict)
+        ],
+    }
+    section = (
+        '<section id="watch"><h2>重点关注 '
+        f'<span class="count" id="watch-count">{_esc(count_text)}</span></h2>\n'
+        '<div class="watch-panel">\n'
+        f'<div class="kw-chips" id="kw-chips">{kw_chips}</div>\n'
+        '<div class="watch-controls">'
+        '<input type="text" id="watch-input" placeholder="输入自定义关注词，回车添加（可用逗号分隔多个）" aria-label="自定义关注词" autocomplete="off">'
+        '<button type="button" id="watch-add">添加</button>'
+        '<button type="button" id="watch-clear">清空</button>'
+        '<button type="button" id="watch-reset">恢复默认</button>'
+        '</div>\n'
+        f'<div class="watch-presets" aria-label="预设关注词包"><span class="wp-label">预设词包（可多选叠加）：</span>{preset_buttons}</div>\n'
+        '</div>\n'
+        f'<div id="watch-results">{results_html}</div>\n'
+        '</section>'
+    )
+    return section, _json_for_script(island)
 
 
 def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
@@ -2699,13 +3461,21 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
     for slug in included_slugs:
         if slug and slug not in PLATFORM_NAMES:
             platform_options.append(f'<option value="{_esc(slug)}">{_esc(slug)}</option>')
+    tag_buttons = "".join(
+        f'<button type="button" class="tag-chip" data-tag="{_esc(t)}" aria-pressed="false">{_esc(t)}</button>'
+        for t in TAG_NAMES
+    )
     toolbar_html = (
         '<div class="toolbar" id="toolbar" hidden>'
         '<input type="search" id="q" placeholder="搜索话题 / 关键词…" aria-label="搜索话题" autocomplete="off">'
         f'<select id="platform" aria-label="按平台筛选">{"".join(platform_options)}</select>'
         '<button type="button" id="clear-filters">清除</button>'
+        '<button type="button" id="only-notes" aria-pressed="false">只看批注</button>'
+        '<button type="button" id="export-notes">导出批注</button>'
         '<span class="result-count" id="result-count" aria-live="polite"></span>'
         "</div>\n"
+        f'<div class="tagbar" id="tagbar" hidden aria-label="按标签筛选">'
+        f'<span class="tagbar-label">标签筛选</span>{tag_buttons}</div>\n'
         '<p class="empty" id="filter-empty" hidden>当前筛选条件下没有匹配的条目。</p>\n'
     )
 
@@ -2738,17 +3508,19 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
             plats = ",".join(dict.fromkeys(m["platform"] for m in c["members"]))
             group_search = _search_text(c["topic"], *[f'{m["name"]} {m["title"]}' for m in c["members"]])
             members = "".join(
-                '<li class="filter-item" data-platforms="{}" data-search="{}">'
+                '<li class="filter-item" data-platforms="{}" data-search="{}"{}>'
                 '<span class="member-plat">{} #{}</span>{}<span class="heat">{}</span></li>'.format(
                     _esc(m["platform"]), _esc(_search_text(m["title"], m.get("heat_label"))),
+                    _item_meta_attrs(m["title"]),
                     _esc(m["name"]), _esc(m["rank"]), _html_link(m["title"], m.get("url")),
                     _esc(m.get("heat_label") or ""))
                 for m in c["members"]
             )
+            verdict_html = f'<p class="verdict">{_esc(c["verdict"])}</p>' if c.get("verdict") else ""
             cross_parts.append(
                 f'<div class="card filter-group" data-platforms="{_esc(plats)}" '
                 f'data-search="{_esc(group_search)}"><div class="topic">{_esc(c["topic"])}</div>'
-                f'<div class="badges">{badges}</div><ul class="members">{members}</ul></div>'
+                f'{verdict_html}<div class="badges">{badges}</div><ul class="members">{members}</ul></div>'
             )
         cross_html = "".join(cross_parts)
     else:
@@ -2762,18 +3534,18 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         rows = []
         for it in r["new"]:
             rows.append(
-                f'<li class="filter-item" data-search="{_esc(_search_text("新上榜", it["title"]))}">'
+                f'<li class="filter-item" data-search="{_esc(_search_text("新上榜", it["title"]))}"{_item_meta_attrs(it["title"])}>'
                 f'<span class="tag">新上榜</span>#{_esc(it["rank"])} {_html_link(it["title"], it.get("url"))}</li>'
             )
         for it in r["dropped"]:
             rows.append(
-                f'<li class="filter-item" data-search="{_esc(_search_text("掉榜", it["title"]))}">'
+                f'<li class="filter-item" data-search="{_esc(_search_text("掉榜", it["title"]))}"{_item_meta_attrs(it["title"])}>'
                 f'<span class="tag drop">掉榜</span>原 #{_esc(it["prev_rank"])} {_html_link(it["title"], it.get("url"))}</li>'
             )
         for it in r["moved"]:
             arrow = "↑" if it["delta"] > 0 else "↓"
             rows.append(
-                f'<li class="filter-item" data-search="{_esc(_search_text(it["title"]))}">'
+                f'<li class="filter-item" data-search="{_esc(_search_text(it["title"]))}"{_item_meta_attrs(it["title"])}>'
                 f'<span class="tag move">{arrow}{abs(int(it["delta"]))}</span>'
                 f'#{_esc(it["prev_rank"])} → #{_esc(it["rank"])} {_html_link(it["title"], it.get("url"))}</li>'
             )
@@ -2819,11 +3591,13 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
                 )
             plats = ",".join(dict.fromkeys(o["platform"] for o in c["order"]))
             search = _search_text(c["topic"], *[f'{o["name"]} {o["title"]}' for o in c["order"]])
+            all_text = " ".join([c["topic"]] + [o.get("title") or "" for o in c["order"]])
+            verdict_html = f'<p class="verdict">{_esc(c["verdict"])}</p>' if c.get("verdict") else ""
             diff_parts.append(
-                f'<div class="card filter-item" data-platforms="{_esc(plats)}" data-search="{_esc(search)}">'
+                f'<div class="card filter-item" data-platforms="{_esc(plats)}" data-search="{_esc(search)}"{_item_meta_attrs(all_text)}>'
                 f'<div class="topic">{_esc(c["topic"])}</div>'
                 f'<div class="meta">{_esc(c["platform_count"])} 平台 · 跨 {_esc(_fmt_span(c["span_minutes"]))}</div>'
-                f'<div class="steps">{"".join(steps)}</div></div>'
+                f'{verdict_html}<div class="steps">{"".join(steps)}</div></div>'
             )
         diffusion_html = "".join(diff_parts)
     else:
@@ -2846,7 +3620,7 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
                 delta_html = '<span class="note">—</span>'
             row_search = _search_text(pname, p.get("title"), "持续在榜")
             body_rows.append(
-                f'<tr class="filter-item" data-platforms="{_esc(pslug)}" data-search="{_esc(row_search)}">'
+                f'<tr class="filter-item" data-platforms="{_esc(pslug)}" data-search="{_esc(row_search)}"{_item_meta_attrs(p["title"])}>'
                 f'<td>{_esc(pname)}</td><td>#{_esc(p["rank"])}</td>'
                 f'<td>{_html_link(p["title"], p.get("url"))}</td>'
                 f'<td>连续 {_esc(p["streak"])} 次</td>'
@@ -2881,7 +3655,7 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
                 detail = f'#{_esc(p["first_rank"])} → #{_esc(p["rank"])}（无热度值）'
             row_search = _search_text(pname, p.get("title"), detail)
             body_rows.append(
-                f'<tr class="filter-item" data-platforms="{_esc(pslug)}" data-search="{_esc(row_search)}">'
+                f'<tr class="filter-item" data-platforms="{_esc(pslug)}" data-search="{_esc(row_search)}"{_item_meta_attrs(p["title"])}>'
                 f'<td>{_esc(pname)}</td><td>{_html_link(p["title"], p.get("url"))}</td>'
                 f'<td>{change_html}</td><td class="note">{_esc(detail)}</td></tr>'
             )
@@ -2893,6 +3667,7 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         rising_html = '<p class="empty">暂无上升条目。</p>'
 
     # 4. per-platform top lists
+    watch_keywords = list(data.get("watch") or [])
     plat_cards = []
     for r in data["platforms"]:
         items = r.get("items") or []
@@ -2902,9 +3677,11 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         for it in items:
             heat = it.get("heat_label") or (f"heat {it['heat']}" if it.get("heat") is not None else "")
             spark = _sparkline(it.get("rank_history"))
+            watched = bool(match_keywords(it.get("title"), watch_keywords))
+            wl_badge = f'<span class="wl-badge"{"" if watched else " hidden"}>关注</span>'
             lis.append(
-                f'<li class="filter-item" data-search="{_esc(_search_text(it.get("title"), heat))}">'
-                f'{_html_link(it["title"], it.get("url"))} <span class="heat">{_esc(heat)}</span>{spark}</li>'
+                f'<li class="filter-item" data-search="{_esc(_search_text(it.get("title"), heat))}"{_item_meta_attrs(it["title"])}>'
+                f'{_html_link(it["title"], it.get("url"))} <span class="heat">{_esc(heat)}</span>{wl_badge}{spark}</li>'
             )
         plat_cards.append(
             f'<div class="plat-card filter-group" data-platforms="{_esc(r["platform"])}" '
@@ -2926,6 +3703,8 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
     notes.append('<p class="note">新上榜 / 掉榜按两次快照的共同深度截断后比较，避免榜单条数变化被误判为名次变化。</p>')
     notes.append('<p class="note">跨平台聚类、扩散顺序与趋势均为启发式结果，引用前请核对原始标题与链接。</p>')
     notes.append('<p class="note">各平台榜单中的小折线为近 12 份快照的排名轨迹（越靠上排名越高；断点表示该份快照未上榜）。</p>')
+    notes.append('<p class="note">重点关注：支持自定义关注词与预设词包（在浏览器中修改后保存在本机 localStorage，后续日期自动沿用，可点「恢复默认」重置为页面配置）。</p>')
+    notes.append('<p class="note">标签为关键词规则自动归类（可多标签），仅供筛选参考；「批注」保存在本机浏览器 localStorage，点击「导出批注」可下载为 Markdown。</p>')
     notes.append('<p class="note">快捷键：<kbd>/</kbd> 聚焦搜索，<kbd>←</kbd> / <kbd>→</kbd> 切换上一期 / 下一期，'
                  '<kbd>Esc</kbd> 清除搜索；「新上榜与排名变化」中条目较多的平台默认折叠，点击平台名展开。</p>')
 
@@ -2936,10 +3715,15 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
     gen_short = generated_raw[:16].replace("T", " ")
     data_at_html = f' · 数据时间 {_esc(_short_time(data_at_raw))}' if data_at_raw else ""
     title = _esc(data["title"])
+    watch_list = list(data.get("watch") or [])
+    watch_section_html, watch_island_json = _render_watch_html(data)
+    sentinel_html = _render_sentinel_html(data)
     script = (_BRIEF_JS
               .replace("__REFRESH__", str(int(refresh) if refresh and refresh > 0 else 0))
-              .replace("__GENERATED__", json.dumps(generated_raw))
-              .replace("__DATE__", json.dumps(str(data.get("date") or "")))
+              .replace("__GENERATED__", _json_for_script(generated_raw))
+              .replace("__DATE__", _json_for_script(str(data.get("date") or "")))
+              .replace("__INITIAL_WATCH__", _json_for_script(watch_list))
+              .replace("__TAG_NAMES__", _json_for_script(TAG_NAMES))
               .replace("__STALE_HOURS__", str(stale_hours))
               .replace("__ARCHIVE__", "true" if archive_mode else "false"))
     cross_badge = _count_badge(len(cross), len(data["cross_platform"]), "组")
@@ -2968,13 +3752,16 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         f'<p class="meta">日期 {_esc(data["date"])}{data_at_html} · 生成于 {_esc(gen_short)} · '
         f'收录 {_esc(s["platforms_included"])}/{_esc(s["platforms_total"])} 个平台 · '
         f'共 {_esc(s["items_total"])} 条</p>\n'
-        '<nav class="toc" aria-label="页面导航"><a href="#topics">跨平台热议</a><a href="#changes">新上榜与变化</a>'
-        '<a href="#trend">趋势亮点</a><a href="#platforms">各平台榜单</a><a href="#notes">数据说明</a></nav>\n'
+        '<nav class="toc" aria-label="页面导航"><a href="#watch">重点关注</a><a href="#topics">跨平台热议</a>'
+        '<a href="#changes">新上榜与变化</a><a href="#trend">趋势亮点</a><a href="#platforms">各平台榜单</a>'
+        '<a href="#sentinel">数据哨兵</a><a href="#notes">数据说明</a></nav>\n'
         f"{date_nav_html}"
         "</header>\n"
         f"{stale_html}"
         f"{toolbar_html}"
         f'<div class="stats">{stat_html}</div>\n'
+        f"{watch_section_html}\n"
+        f"{sentinel_html}"
         f'<section id="topics"><h2>跨平台热议话题 {cross_badge}</h2>{cross_html}</section>\n'
         f'<section id="changes"><h2>新上榜与排名变化 <span class="count">较上一份快照 · 共 {change_total} 条</span></h2>{changes_html}</section>\n'
         '<section id="trend"><h2>趋势亮点</h2>\n'
@@ -2985,7 +3772,8 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         f'<section id="platforms"><h2>各平台 Top {_esc(top)}</h2>{platforms_html}</section>\n'
         f'<section id="notes"><h2>数据说明</h2>{"".join(notes)}</section>\n'
         f'<footer>由 social-hot v{_esc(__version__)} 生成 · 快照目录 {_esc(data["dir"])} · 生成于 {generated}{refresh_note}</footer>\n'
-        f"</div>\n<script>{script}</script>\n</body>\n</html>\n"
+        f'</div>\n<script type="application/json" id="watch-data">{watch_island_json}</script>\n'
+        f"<script>{script}</script>\n</body>\n</html>\n"
     )
 
 
@@ -3128,7 +3916,8 @@ def write_brief_html_bundle(out_dir: str, data: Dict[str, Any], *, refresh: int 
                 continue
             try:
                 datas[date_display] = brief_snapshots(
-                    directory, date=date_display, top=top, platforms=platforms, title=title)
+                    directory, date=date_display, top=top, platforms=platforms, title=title,
+                    watch=data.get("watch"))
             except ValueError:
                 continue
     for date_display, item_data in datas.items():
@@ -3227,15 +4016,18 @@ def fetch_hot(platform: str, *, limit: int = 10, region: str = "US", timeout: fl
     # raise their own request timeout (e.g. xiaohongshu's 20s floor).
     live_probe = bool(getattr(_TLS, "live_probe", False))
     _TLS.deadline = time.monotonic() + max(0.5, float(timeout)) + (0.0 if live_probe else 5.0)
+    t_start = time.monotonic()
     try:
         items, backend = ADAPTERS[slug](limit, region, timeout)
     except Exception as exc:  # noqa: BLE001 - report every failure as data
         result["status"] = "failed"
         result["error"] = str(exc)
         result["error_code"] = getattr(exc, "code", None) or "unexpected_error"
+        result["latency_ms"] = int(round((time.monotonic() - t_start) * 1000))
         return result
     finally:
         _TLS.deadline = None
+    result["latency_ms"] = int(round((time.monotonic() - t_start) * 1000))
     result["items"] = items[:limit]
     result["count"] = len(result["items"])
     result["backend"] = backend
@@ -3537,7 +4329,7 @@ def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_pa
                         times: str = "09:00,14:00,21:00", brief_time: str = "21:05",
                         limit: int = 10, keep: int = 90, top: int = 5, refresh: int = 300,
                         python: Optional[str] = None, script: Optional[str] = None,
-                        proxy: str = "") -> Dict[str, Any]:
+                        proxy: str = "", watch: str = "", watch_packs: Any = None) -> Dict[str, Any]:
     """Describe the recurring jobs: fetch + regenerate HTML page, plus a daily brief refresh."""
     skill = os.path.abspath(os.path.expanduser(skill_dir))
     snap = os.path.abspath(os.path.expanduser(snap_dir))
@@ -3548,13 +4340,17 @@ def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_pa
     fetch_times = _parse_times(times)
     brief_at = _parse_hhmm(brief_time) if str(brief_time or "").strip() else None
     fetch_cmd = [py, "-IB", entry, "fetch", "all", "--limit", str(limit),
-                 "--save-dir", snap, "--keep", str(keep), "--format", "markdown"]
+                 "--save-dir", snap, "--keep", str(keep), "--format", "markdown",
+                 "--audit-log", os.path.join(brief_out, "audit.jsonl")]
     if proxy:
         fetch_cmd += ["--proxy", proxy]
+    watch_keywords = resolve_watch(watch, watch_packs)
     brief_cmd = [py, "-IB", entry, "brief", "--dir", snap, "--top", str(top),
                  "--format", "html", "--output-dir", brief_out]
     if refresh and refresh > 0:
         brief_cmd += ["--refresh", str(refresh)]
+    if watch_keywords:
+        brief_cmd += ["--watch", ",".join(watch_keywords)]
     return {
         "skill_dir": skill, "snap_dir": snap, "brief_dir": brief_out, "log": log,
         "python": py, "fetch_times": fetch_times, "brief_time": brief_at,
@@ -3770,7 +4566,8 @@ def resolve_backend(name: str) -> str:
 def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, log_path: str = "",
                  times: str = "09:00,14:00,21:00", brief_time: str = "21:05", limit: int = 10,
                  keep: int = 90, top: int = 5, refresh: int = 300, backend: str = "auto",
-                 python: str = "", dry_run: bool = False, proxy: str = "") -> Tuple[int, str]:
+                 python: str = "", dry_run: bool = False, proxy: str = "",
+                 watch: str = "", watch_packs: Any = None) -> Tuple[int, str]:
     chosen = resolve_backend(backend)
     try:
         if action == "status":
@@ -3806,7 +4603,8 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
         spec = build_schedule_spec(skill_dir=skill_dir, snap_dir=snap_dir, brief_dir=brief_dir,
                                    log_path=log_path, times=times, brief_time=brief_time,
                                    limit=limit, keep=keep, top=top, refresh=refresh,
-                                   python=python or None, script=script_arg, proxy=proxy)
+                                   python=python or None, script=script_arg, proxy=proxy,
+                                   watch=watch, watch_packs=watch_packs)
         if chosen == "launchd":
             res = install_launchd(spec, dry_run=dry_run)
             lines = ["backend: launchd" + (" (dry-run)" if dry_run else "")]
@@ -3877,6 +4675,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                          help="Save successful results as snapshots under this directory (for 'diff')")
     p_fetch.add_argument("--keep", type=int, default=0,
                          help="With --save-dir: keep only the newest N snapshots per platform (0 = keep all)")
+    p_fetch.add_argument("--audit-log", default="",
+                         help="Append per-platform JSONL audit records (no URLs or credentials) to this file")
 
     p_diff = sub.add_parser("diff", help="Compare snapshots per platform")
     p_diff.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
@@ -3921,6 +4721,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                          help="With --format html: auto-refresh the page every N seconds (0 = off)")
     p_brief.add_argument("--archive-all", action="store_true",
                          help="With --format html --output-dir: also render archive pages for every snapshot date")
+    p_brief.add_argument("--watch", default="",
+                         help="Custom watch keywords (comma-separated), highlighted in 重点关注")
+    p_brief.add_argument("--watch-pack", action="append", default=[], metavar="NAME",
+                         help=f"Watch preset pack(s) ({', '.join(list(WATCH_PRESETS) + ['all'])}); repeatable or comma-separated")
     p_brief.add_argument("--format", choices=["markdown", "json", "html"], default="markdown")
     p_brief.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
@@ -3948,6 +4752,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                          help="Print the generated schedule without installing it")
     p_sched.add_argument("--proxy", default=argparse.SUPPRESS,
                          help=proxy_help + " For 'install', the value is embedded into the scheduled fetch command.")
+    p_sched.add_argument("--watch", default="",
+                         help="For 'install': default watch keywords embedded into scheduled brief regeneration")
+    p_sched.add_argument("--watch-pack", action="append", default=[], metavar="NAME",
+                         help="For 'install': default watch preset pack(s) embedded into scheduled brief")
 
     args = parser.parse_args(argv)
     try:
@@ -4066,8 +4874,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
             return 2
         try:
+            watch_kw = resolve_watch(args.watch, args.watch_pack)
             data = brief_snapshots(args.dir, date=args.date or None, top=args.top,
-                                   platforms=slugs, title=args.title or None)
+                                   platforms=slugs, title=args.title or None,
+                                   watch=watch_kw)
         except ValueError as exc:
             print(f"brief: {exc}", file=sys.stderr)
             return 2
@@ -4120,6 +4930,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             times=args.times, brief_time=args.brief_time, limit=args.limit, keep=args.keep,
             top=args.top, refresh=args.refresh, backend=args.backend, python=args.python,
             dry_run=args.dry_run, proxy=args.proxy or "",
+            watch=getattr(args, "watch", "") or "",
+            watch_packs=getattr(args, "watch_pack", None) or None,
         )
         (sys.stdout if rc == 0 else sys.stderr).write(text)
         return rc
@@ -4139,6 +4951,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     return 2
             data = fetch_all(limit=args.limit, region=args.region, timeout=args.timeout,
                              platforms=selected, cluster=not args.no_cluster)
+            if getattr(args, "audit_log", ""):
+                append_audit_log(args.audit_log, data["platforms"])
             if args.save_dir:
                 saved = sum(1 for r in data["platforms"] if save_snapshot(args.save_dir, r))
                 if args.keep > 0:
@@ -4156,6 +4970,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
             return 2
         result = fetch_hot(target, limit=args.limit, region=args.region, timeout=args.timeout)
+        if getattr(args, "audit_log", ""):
+            append_audit_log(args.audit_log, [result])
         if args.save_dir:
             if save_snapshot(args.save_dir, result):
                 print(f"[social-hot] saved snapshot for {target} under {args.save_dir}", file=sys.stderr)

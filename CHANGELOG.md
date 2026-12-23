@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.10.0 (2026-12-23)
+
+- Watchlist (关注词) with both custom input and presets: `brief --watch "政策,芯片"` and `brief --watch-pack ai|policy|finance|tech|all` (repeatable or comma-separated, combined and de-duplicated, capped at 30 keywords); ASCII keywords use word-boundary matching so `AI` does not match `said`, while CJK keywords match substrings
+- Interactive watchlist panel on the HTML page ("重点关注"): type custom keywords (comma-separated supported, Enter to add), click preset pack buttons to add them, remove individual chips, clear, or reset to page defaults; edits persist in `localStorage` across dates/reloads and matching items also get a "关注" badge in the per-platform lists (hits are not truncated by `--top`)
+- Automatic tags (`tags` on items) via keyword rules into 8 categories (政策监管 / 财经商业 / 科技AI / 汽车出行 / 国际局势 / 社会民生 / 文体娱乐 / 生活消费, up to 3 per item) with a multi-select tag filter bar in HTML (`data-tags` on filter items), linked with search, platform filter and result counter
+- Resonance conclusions: cross-platform clusters and diffusion cards now carry a one-sentence `verdict` (earliest platform/rank/time, spread span to the last platform) shown in HTML and Markdown
+- Data sentinel alerts (`alerts` on brief data + a `#sentinel` section in HTML and Markdown): uncovered platforms, abnormal list churn (≥50% overall or ≥80% per platform), and heat surges (≥100% growth)
+- Human annotations on the webpage (JS + `localStorage`): per-item "批注" editor on lists and table rows, "只看批注" filter and "导出批注" Markdown download
+- Audit log & security docs: `fetch --audit-log FILE` appends credential-free JSONL records (platform/status/count/backend/error_code/latency_ms/proxied/version); scheduled fetch embeds `--audit-log <brief-dir>/audit.jsonl`; `schedule install` accepts `--watch` / `--watch-pack` for default page keywords; README/SKILL gain a Security & Governance section
+- Safety: embedded JSON escapes `</` to prevent `</script>` breakout; client-side watch links only render `http(s)` URLs; fixed stale `Axel-Labhub` links in README/pyproject to `Aaron-Labhub`
+- Tests: 124 offline tests (+8 for watchlist/word boundaries/tags/verdicts/alerts/island escaping/CLI/audit/schedule flags)
+- Docs: README / SKILL.md updated
+
 ## 0.9.0 (2026-12-23)
 
 - Brief page readability: each platform group in "新上榜与排名变化" is now a collapsible `<details>` card whose summary shows new / dropped / up / down counts plus the depth note; groups with more than 8 rows start collapsed, the inline script expands groups with matches while filtering and restores the default state afterwards

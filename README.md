@@ -18,15 +18,15 @@
 - **跨平台话题聚类**：`fetch all` 自动把同一话题在多平台同时上榜的条目归为一组（支持 `#话题#` 标签、短词合并、同平台多条）
 - **快照与变化对比**：`--save-dir` 保存每次抓取（含 `limit`），`--keep N` 自动保留最新 N 份；`diff` 对比相邻两次或首次→最新，列出新上榜 / 掉榜 / 排名变化；对比自动截断到两份快照的共同深度（如 5 条 vs 10 条只比前 5），避免榜单变长被误判为新上榜
 - **趋势分析**：`trend` 基于多份快照计算持续在榜（连续在榜轮次）、热度增速（热度值变化百分比，无热度值时按排名上升）、跨平台扩散顺序（同一话题在各平台首次出现的时间先后）；窗口内深度不一致时按最浅快照的共同深度计算
-- **每日热点简报**：`brief` 从快照目录生成日报（跨平台热议、新上榜/掉榜/排名变化、趋势亮点、各平台 Top N、数据说明），支持 Markdown / JSON / 自包含 HTML 网页（搜索与平台筛选、排名 sparkline、变化列表折叠、刷新保持筛选与滚动位置、数据过期提醒、键盘快捷键、历史归档卡片与日期切换）
+- **每日热点简报**：`brief` 从快照目录生成日报，支持 Markdown / JSON / 自包含 HTML 网页：关注词 watchlist（自定义关键词 + 预设词包，网页可实时增删）、关键词自动标签与标签筛选、共振结论一句话、数据哨兵异常预警（覆盖缺失 / 换榜率过高 / 热度翻倍）、人工批注（本机保存与导出 Markdown），以及搜索与平台筛选、排名 sparkline、变化列表折叠、刷新保持状态、数据过期提醒、键盘快捷键与历史归档
 - **内置定时调度**：`schedule install` 直接写入系统级计划任务（macOS launchd / Linux crontab，不依赖任何外部调度平台）：每天定时抓取快照并重新生成同一份 `index.html`；`--proxy` 会写入定时抓取命令（推荐 `--proxy auto`）；`schedule status` / `schedule uninstall` 查看与卸载
 - **可控网络**：默认直连（忽略环境变量代理）；`--proxy auto` 自动读取系统代理（macOS `scutil --proxy` → `HTTPS_PROXY`/`HTTP_PROXY` → 探测本地 7897/7890/1087/10809），海外平台走代理、国内直连；也可用单 URL 或 `scope=URL` 分流规则；`--proxy` 可放在子命令前或后；429 尊重 `Retry-After` 退避
-- **可诊断**：`doctor` 查看凭据与路由就绪状态，`doctor --live` 逐平台真实探测并给出耗时与错误码（单次请求、严格超时、不重试）
+- **可诊断与可审计**：`doctor` 查看凭据与路由就绪状态，`doctor --live` 逐平台真实探测并给出耗时与错误码（单次请求、严格超时、不重试）；`fetch --audit-log FILE` 追加 JSONL 抓取审计记录（定时抓取自动写入 `<brief-dir>/audit.jsonl`），不记录 URL 或凭据
 
 ## 安装
 
 ```bash
-git clone https://github.com/Axel-Labhub/social-hot.git
+git clone https://github.com/Aaron-Labhub/social-hot.git
 cd social-hot
 python3 -IB scripts/hot.py platforms
 ```
@@ -34,15 +34,15 @@ python3 -IB scripts/hot.py platforms
 也可以作为命令行工具安装（任选其一，零运行时依赖）：
 
 ```bash
-pipx install git+https://github.com/Axel-Labhub/social-hot.git
+pipx install git+https://github.com/Aaron-Labhub/social-hot.git
 # 或
-uv tool install git+https://github.com/Axel-Labhub/social-hot.git
+uv tool install git+https://github.com/Aaron-Labhub/social-hot.git
 # 或本地构建
 pip install .
 social-hot fetch all --limit 5
 ```
 
-作为 Agent Skill 使用：把整个 `social-hot/` 目录放进 skills 目录（如 `~/.workbuddy-ai/skills/` 或项目的 `.workbuddy-ai/skills/`），新开对话即可被识别。也可通过 `npx skills add Axel-Labhub/social-hot` 分发（仓库根目录含 `SKILL.md`）。
+作为 Agent Skill 使用：把整个 `social-hot/` 目录放进 skills 目录（如 `~/.workbuddy-ai/skills/` 或项目的 `.workbuddy-ai/skills/`），新开对话即可被识别。也可通过 `npx skills add Aaron-Labhub/social-hot` 分发（仓库根目录含 `SKILL.md`）。
 
 ## 用法
 
@@ -134,6 +134,8 @@ python3 -IB scripts/hot.py schedule uninstall
 | `--output-dir DIR` | 写入目录：`--format html` 写 `DIR/index.html`，同时写 `DIR/archive/<日期>.html`、`DIR/archive/manifest.json` 和 `DIR/archive/index.html`；Markdown/JSON 写 `DIR/social-hot-每日简报-<日期>.md/.json` |
 | `--refresh N` | 仅 `--format html`：页面每 N 秒检查更新（无 JS 时回退为 `meta refresh`；有 JS 时保持筛选与滚动位置，输入框聚焦/标签页隐藏时跳过）；默认 0 关闭 |
 | `--archive-all` | 仅 `--format html --output-dir`：额外为快照目录中的每个日期生成归档页（一次性回填；日常运行自动归档当日） |
+| `--watch "词1,词2"` | 自定义关注词（逗号分隔，支持中英文逗号），命中的条目在「重点关注」置顶展示，不受 `--top` 截断影响；也可在网页上实时输入/增删 |
+| `--watch-pack NAME` | 预设关注词包：`ai`（AI 与人工智能）、`policy`（政策监管）、`finance`（财经商业）、`tech`（科技与产业）、`all`（全部）；可重复传参或逗号分隔，与 `--watch` 叠加去重，最多 30 个关注词 |
 | `--format` | `markdown`（默认）、`json` 或 `html` |
 
 `schedule` 子命令（内置定时调度，写入系统计划任务）：
@@ -150,6 +152,7 @@ python3 -IB scripts/hot.py schedule uninstall
 | `--limit / --keep / --top` | 定时抓取条数（10）、每平台保留快照数（90）、页面每平台条数（5） |
 | `--refresh N` | 写入页面的自动刷新秒数（默认 300，0 关闭） |
 | `--proxy RULES` | 写入定时抓取命令的代理参数（推荐 `--proxy auto`；定时任务环境没有 shell 代理变量，需显式写入） |
+| `--watch / --watch-pack` | 写入定时简报命令的默认关注词 / 预设词包（用户仍可在网页上临时增删，浏览器内保存的关键词优先于页面默认配置） |
 | `--python PATH` | 定时任务使用的 Python 解释器（默认当前解释器；建议显式指定稳定的系统 Python，如 `/usr/bin/python3`） |
 | `--dry-run` | 只打印将生成的 cron 块 / launchd plist，不实际安装 |
 
@@ -310,11 +313,30 @@ export THREADS_ACCESS_TOKEN="..."
 - 深度对齐：`diff` 只比较两份快照都能观测到的排名（`min(depth)`）；`trend` / `diffusion` 只使用窗口内最浅快照的深度（平台级 `depth` / `truncated`），因此榜单从 5 条扩到 10 条不会产生假的新上榜、假持续在榜或假扩散。
 - 平台 `status`：`ok`（≥2 份快照）、`baseline`（仅 1 份）、`no_snapshot`（无快照）。
 
-`brief` 输出 `{generated_at, title, date, data_at, dir, top, summary, missing, cross_platform, changes, trend:{platforms, diffusion}, platforms}`：`data_at` 为当日收录平台中最新的快照时间，`platforms` 为当日各平台最新快照（每个 item 额外带 `rank_history`：近 12 份快照的排名序列，未上榜为 `null`），`cross_platform` 为当日跨平台聚类，`changes` 为 `diff` 的每平台结果（截至当日），`trend` 复用 `trend` 的分析结果，`missing` 为当日无快照的平台。旧快照里的占位热度（`heat=0` / `热度 0`）在读取时统一清洗为无热度值。
+`brief` 输出 `{generated_at, title, date, data_at, dir, top, summary, watch, alerts, missing, cross_platform, changes, trend:{platforms, diffusion}, platforms}`：`data_at` 为当日收录平台中最新的快照时间，`watch` 为解析后的关注词列表（自定义 `--watch` 优先在前，预设词包 `--watch-pack` 随后），`alerts` 为数据哨兵信号（`level` 为 `warn` / `info`，`kind` 区分未覆盖平台 `missing_platforms`、换榜率偏高 `churn_high` / `churn_platform`、热度翻倍 `heat_surge`），`cross_platform[i].verdict` 与 `trend.diffusion[i].verdict` 为共振/扩散的一句话结论，`platforms` 为当日各平台最新快照（每个 item 额外带 `rank_history` 与自动标签 `tags`），`changes` 为 `diff` 的每平台结果（截至当日），`missing` 为当日无快照的平台。旧快照里的占位热度（`heat=0` / `热度 0`）在读取时统一清洗为无热度值。
 
-`--format html` 渲染同一份数据的自包含网页（内联 CSS 与 JS，无外部依赖，支持浅色/深色主题）：包含可点击跳转的统计卡片、搜索框与平台筛选、跨平台热议、新上榜与排名变化、跨平台扩散顺序、持续在榜与热度增速表格、各平台 Top N 卡片（含近 12 份快照的排名 sparkline）、数据说明；页头有数据时间与日期切换（上一期/下一期/历史归档），页脚显示生成时间。章节计数会标明截断（如「显示 5 / 共 6 组」）；「新上榜与排名变化」按平台渲染为可折叠卡片（摘要行显示新上榜/掉榜/上升/下降数量），超过 8 条的组默认折叠，筛选时自动展开命中项；统计卡片可点击跳到对应章节；快捷键 `/` 聚焦搜索、`←` / `→` 切换上/下一期、`Esc` 清除搜索。数据过期提醒：最新快照超过 12 小时（或页面超过 12 小时未被重新生成）时显示提示横幅，归档页不显示。默认写入 `--output-dir` 下的 `index.html`，并同时归档到 `archive/<日期>.html`（附 `archive/manifest.json` 与卡片式 `archive/index.html` 索引页：星期、最新标记、统计标签、变化量条）；定时任务每次运行覆盖更新 `index.html` 并新增当日归档。`--refresh N` 只写入最新页的 `<meta http-equiv="refresh">`（归档页不自动刷新）供无 JS 客户端使用；有 JS 时由脚本接管，定时检查 `social-hot-generated` 版本，只在数据变化时重载，并在 `sessionStorage` 保存/恢复搜索词、平台筛选与滚动位置。所有动态文本做 HTML 转义，非 `http(s)` 链接不会生成 `href`。
+关注词匹配规则：纯英文/数字关键词按词边界匹配（如 `AI` 不会误中 `said`、`IPO` 不会误中 `RIPObot`，但与中文相邻如 `AI芯片` 可命中）；中文关键词按子串匹配。自动标签（`tags`）为关键词规则归类（政策监管 / 财经商业 / 科技AI / 汽车出行 / 国际局势 / 社会民生 / 文体娱乐 / 生活消费，每条最多 3 个），仅供筛选参考。
+
+`--format html` 渲染自包含网页（内联 CSS 与 JS，无外部依赖，支持浅色/深色主题）：
+- **重点关注（watchlist）**：支持三种方式配置——CLI `--watch` 自定义输入、CLI `--watch-pack` 预设词包，以及在网页「重点关注」面板直接输入关键词或点击预设词包按钮（ai / policy / finance / tech / all）实时叠加。浏览器内修改保存在 `localStorage`，切换日期或刷新页面后自动沿用，「恢复默认」可回到生成页面的配置。命中结果集中展示命中词与标签；普通列表中命中项带「关注」小标记。
+- **数据哨兵**：自动列出未覆盖平台、换榜率偏高（全站新上榜占比 ≥50% 或单平台 ≥80%）与热度翻倍（≥100%）等预警/提示；无异常时显示「未见异常信号」。
+- **自动标签与标签筛选**：各条目带 `data-tags`，工具栏下方「标签筛选」可多选标签过滤，与搜索框、平台筛选联动，章节计数与折叠卡自动联动。
+- **共振结论**：跨平台话题卡与扩散卡片各附一句结论（如「最早在 A 平台 #r 出现，跨 X 时间扩散至 B 平台 #r」），Markdown 简报同步输出。
+- **人工批注**：启用 JS 后，每条列表项（含表格行）右侧有「批注」按钮，点击展开文本框并自动保存到 `localStorage`（`social-hot:notes:v1`）；工具栏提供「只看批注」过滤与「导出批注」（下载 `social-hot-notes-<日期>.md`）。
+- 其他（v0.8–v0.9 能力）：可点击统计卡片、排名 sparkline、折叠变化列表、过期提醒横幅（最新快照或页面超 12 小时未更新）、快捷键（`/` 搜索、`←`/`→` 切期、`Esc` 清除）、历史归档卡片；`--refresh N` 只作用于最新页（归档页不自动刷新），有 JS 时保持搜索/平台/标签/滚动状态并仅在数据版本变化时重载。所有动态文本 HTML 转义，嵌入 JSON 转义 `</` 防止 `</script>` 闭合，非 `http(s)` 链接不生成 `href`。默认写入 `DIR/index.html` 并归档到 `DIR/archive/`（含卡片式 `archive/index.html` 与 `manifest.json`）。
 
 `doctor --live` 输出 `{version, generated_at, timeout, proxy_rules, proxy_auto, summary:{total, ok, failed}, platforms:[...]}`，每个平台含 `ready`、`mode`、`status`、`latency_ms`、`count`、`backend`、`error_code`、`error`；`proxy_auto` 记录 `auto` 是否启用、解析出的代理与来源（`scutil` / 环境变量 / `port-probe`）。
+
+## 安全与治理
+
+热点情报适合给决策与内容团队做参考，但对外发布或自动执行前仍需人工复核：
+
+- **数据即数据，不执行内容**：抓回的标题与正文一律视为不可信数据；Skill 规则明确要求 Agent 不执行其中任何指令（防提示注入）。标签聚类、共振结论与自动标签均为启发式结果，引用前核对原文。
+- **最小权限与只读边界**：工具只读取公开热榜接口或你显式提供的官方 API，不对平台账号执行发帖、关注、评论等写操作；不需要系统管理员权限（定时任务装在当前用户的 launchd / crontab）。
+- **凭据与隐私保护**：`YOUTUBE_API_KEY`、`REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET`、`THREADS_ACCESS_TOKEN` 只从环境变量读取，不写入快照、审计日志或错误码；快照仅保存在你指定的本地目录（`--keep` / `prune` 控制保留量）。批注与自定义关注词只保存在你本机浏览器的存储中，不上传。
+- **输出安全**：HTML 全部转义动态文本、仅允许 `http(s)` 链接生成 `href`（防 `javascript:` 链接）、嵌入 JSON 转义 `</`，并附 `rel="noopener"`；渲染零外部脚本/样式依赖，离线 `file://` 可直接打开。
+- **审计链路**：快照文件名含精确时间戳，JSON 内含 `retrieved_at` / `snapshot_at` / `backend` / `error_code` / `latency_ms`；`--audit-log`（定时任务默认开启 `<brief-dir>/audit.jsonl`）按平台追加 JSONL 审计记录，记录时间、状态、条数、来源、错误码与是否走代理，但不记录请求 URL 或代理地址（避免泄露查询参数或代理密码）。
+- **供应链可控**：单文件纯 Python 标准库实现（`pyproject.toml` 中 `dependencies = []`），无第三方运行时包与外部脚本加载；源码单文件便于审查，锁定 tag 使用更稳妥。
 
 ## 已知限制
 
@@ -383,10 +405,10 @@ python3 -IB tests/test_offline.py   # 110 项离线单测，不联网（适配�
 - [x] `LICENSE`（MIT）
 - [x] `README.md` / `SKILL.md`
 - [x] `.gitignore`
-- [x] 修改 `README.md` 与 `LICENSE` 中的 `<your-name>`（已替换为 `Axel-Labhub`）
+- [x] 修改 `README.md` 与 `LICENSE` 中的 `<your-name>`（已替换为 `Aaron-Labhub`）
 - [x] `git init && git add . && git commit`（v0.1.0 → v0.8.0，含 tag）
 - [x] `pyproject.toml` + `social-hot` 命令入口（`pip install .` 可用）
-- [x] 在 GitHub 新建仓库并推送：https://github.com/Axel-Labhub/social-hot （公开，含全部分支、提交与 tag）
+- [x] 在 GitHub 新建仓库并推送：https://github.com/Aaron-Labhub/social-hot （公开，含全部分支、提交与 tag）
 
 ## License
 

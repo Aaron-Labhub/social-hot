@@ -1763,5 +1763,171 @@ class BriefV09Tests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertNotIn("<table>", archive_index)
 
 
+class BriefV10Tests(_SnapshotFactoryMixin, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-v10-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _it(self, rank, title, heat=None):
+        return hot.item(rank, title, f"https://example.com/{rank}", heat=heat)
+
+    def _build_cross_and_surge(self):
+        self.write_snapshot("bilibili", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            self._it(1, "苹果", 100)] + [self._it(r, f"旧闻{r}", 50) for r in range(2, 11)], limit=10)
+        self.write_snapshot("bilibili", "20261219T100000000000", "2026-12-19T10:00:00+08:00", [
+            self._it(1, "苹果", 250)] + [self._it(r, f"突发新闻{r}", 60) for r in range(2, 11)], limit=10)
+        self.write_snapshot("weibo", "20261219T110000000000", "2026-12-19T11:00:00+08:00", [
+            self._it(2, "苹果", 500), self._it(3, "政策新规发布", 400)], limit=5)
+
+    def test_resolve_watch_custom_presets_and_limits(self):
+        kws = hot.resolve_watch("AI, 芯片，楼市", ["ai"])
+        self.assertEqual(kws[0], "AI")
+        self.assertEqual(kws.count("AI"), 1)
+        self.assertIn("芯片", kws)
+        self.assertIn("楼市", kws)
+        self.assertIn("大模型", kws)  # from ai preset
+        all_kws = hot.resolve_watch("", "all")
+        for sample in ("AI", "政策", "融资", "芯片"):
+            self.assertIn(sample, all_kws)
+        self.assertEqual(len(hot.resolve_watch(", ".join(f"词{i}" for i in range(60)))), 30)
+        self.assertEqual(hot.resolve_watch("", None), [])
+        with self.assertRaises(ValueError):
+            hot.resolve_watch("", "not-a-pack")
+
+    def test_keyword_matching_word_boundaries(self):
+        self.assertEqual(hot.match_keywords("he said it again", ["AI"]), [])
+        self.assertEqual(hot.match_keywords("国产AI芯片发布", ["AI"]), ["AI"])
+        self.assertEqual(hot.match_keywords("新公司IPO获批", ["IPO"]), ["IPO"])
+        self.assertEqual(hot.match_keywords("RIPObot", ["IPO"]), [])
+        self.assertEqual(hot.match_keywords("并购重组完成", ["并购"]), ["并购"])
+
+    def test_classify_tags(self):
+        tags = hot.classify_tags("央行宣布政策调整，A股大涨")
+        self.assertIn("政策监管", tags)
+        self.assertIn("财经商业", tags)
+        self.assertIn("科技AI", hot.classify_tags("AI大模型发布"))
+        self.assertEqual(hot.classify_tags(""), [])
+        self.assertLessEqual(len(hot.classify_tags("AI 融资 政策 汽车 房价 电影 旅游 美国")), 3)
+
+    def test_verdicts_alerts_and_watch_section(self):
+        self._build_cross_and_surge()
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=1,
+                                   watch="突发新闻2,政策", watch_packs=["ai"])
+        self.assertIn("突发新闻2", data["watch"])
+        cross = next(c for c in data["cross_platform"] if "苹果" in c["topic"])
+        self.assertIn("2 个平台", cross["verdict"])
+        self.assertIn("扩散至 微博 #2", cross["verdict"])
+        self.assertTrue(data["trend"]["diffusion"])
+        self.assertTrue(all(c.get("verdict") for c in data["trend"]["diffusion"]))
+        kinds = {a["kind"] for a in data["alerts"]}
+        self.assertIn("heat_surge", kinds)  # 100 -> 250 = +150%
+        self.assertTrue("churn_high" in kinds or "churn_platform" in kinds)
+        self.assertIn("missing_platforms", kinds)
+
+        # rank #2 watch item still shows even though top=1 truncates Top 1 lists
+        html_text = hot.render_brief_html(data, stale_after_hours=0)
+        self.assertIn('<section id="watch">', html_text)
+        self.assertIn('id="watch-input"', html_text)
+        self.assertIn('data-pack="ai"', html_text)
+        self.assertIn('data-pack="all"', html_text)
+        self.assertIn("突发新闻2", html_text.split('<section id="watch">')[1].split("</section>")[0])
+        self.assertIn('<section id="sentinel">', html_text)
+        self.assertIn('id="tagbar"', html_text)
+        self.assertIn('id="only-notes"', html_text)
+        self.assertIn('id="export-notes"', html_text)
+        self.assertIn('class="verdict"', html_text)
+        self.assertIn('data-tags="', html_text)
+        self.assertIn('data-note-key="', html_text)
+        for placeholder in ("__INITIAL_WATCH__", "__TAG_NAMES__", "__STALE_HOURS__"):
+            self.assertNotIn(placeholder, html_text)
+
+        md = hot.render_brief_md(data)
+        self.assertIn("## 重点关注（关注词命中）", md)
+        self.assertIn("## 数据哨兵", md)
+        self.assertIn("结论：", md)
+
+    def test_html_watch_data_island_escapes_script_breakout(self):
+        danger_title = '</script><script>alert("xss")</script>'
+        raw_item = {"rank": 1, "title": danger_title, "url": "https://example.com/1",
+                    "heat": None, "heat_label": None}
+        self.write_snapshot("bilibili", "20261219T100000000000", "2026-12-19T10:00:00+08:00",
+                            [raw_item], limit=1)
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=1, watch="danger")
+        html_text = hot.render_brief_html(data, stale_after_hours=0)
+        self.assertNotIn('</script><script>alert("xss")</script>', html_text)
+        self.assertIn('<\\/script>', html_text)
+
+    def test_brief_cli_watch_and_invalid_pack(self):
+        self._build_cross_and_surge()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            rc = hot.main(["brief", "--dir", self.tmp, "--date", "2026-12-19", "--top", "1",
+                           "--watch", "苹果", "--watch-pack", "ai", "--format", "json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertIn("苹果", payload["watch"])
+        self.assertIn("大模型", payload["watch"])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = hot.main(["brief", "--dir", self.tmp, "--watch-pack", "bogus", "--format", "json"])
+        self.assertEqual(rc, 2)
+        self.assertIn("unknown watch preset", err.getvalue())
+
+    def test_audit_log_records_without_secrets(self):
+        old_rules = dict(hot._PROXY_RULES)
+        hot.set_proxy("http://user:secretpass@127.0.0.1:7890")
+        try:
+            results = [
+                {"platform": "x", "status": "ok", "count": 5, "backend": "mock",
+                 "latency_ms": 321, "error_code": None,
+                 "error": "http://user:secretpass@example.com/key=SECRET"},
+                {"platform": "reddit", "status": "failed", "count": 0, "backend": None,
+                 "latency_ms": 1200, "error_code": "http_403", "error": "token=SECRET"},
+            ]
+            path = os.path.join(self.tmp, "logs", "audit.jsonl")
+            hot.append_audit_log(path, results)
+            hot.append_audit_log(path, results[:1])
+        finally:
+            hot._PROXY_RULES.clear()
+            hot._PROXY_RULES.update(old_rules)
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertNotIn("SECRET", text)
+        self.assertNotIn("secretpass", text)
+        lines = [json.loads(line) for line in text.strip().splitlines()]
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0]["platform"], "x")
+        self.assertTrue(lines[0]["proxied"])
+        self.assertEqual(lines[0]["latency_ms"], 321)
+        self.assertEqual(lines[1]["error_code"], "http_403")
+
+    def test_fetch_cli_audit_log_and_schedule_flags(self):
+        def fake_adapter(limit, region, timeout):
+            return [self._it(1, "审计话题", 10)], "mock_audit"
+        original = hot.ADAPTERS.get("bilibili")
+        hot.ADAPTERS["bilibili"] = fake_adapter
+        try:
+            audit = os.path.join(self.tmp, "fetch-audit.jsonl")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = hot.main(["fetch", "bilibili", "--limit", "1", "--format", "json", "--audit-log", audit])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.exists(audit))
+        finally:
+            if original is not None:
+                hot.ADAPTERS["bilibili"] = original
+
+        spec = hot.build_schedule_spec(skill_dir=self.tmp, snap_dir=self.tmp + "/s",
+                                       brief_dir=self.tmp + "/w", watch="政策", watch_packs=["ai"])
+        self.assertIn("--audit-log", spec["fetch_cmd"])
+        self.assertIn("--watch", spec["brief_cmd"])
+        joined = " ".join(spec["brief_cmd"])
+        self.assertIn("政策", joined)
+        self.assertIn("大模型", joined)
+        rc, msg = hot.run_schedule("install", skill_dir=self.tmp, snap_dir=self.tmp + "/s",
+                                   brief_dir=self.tmp + "/w", backend="cron", dry_run=True,
+                                   watch_packs="bogus")
+        self.assertEqual(rc, 2)
+        self.assertIn("watch preset", msg)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
