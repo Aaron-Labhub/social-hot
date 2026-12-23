@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.0 (2026-12-23)
+
+- Brief page readability: each platform group in "新上榜与排名变化" is now a collapsible `<details>` card whose summary shows new / dropped / up / down counts plus the depth note; groups with more than 8 rows start collapsed, the inline script expands groups with matches while filtering and restores the default state afterwards
+- Section counts now make `--top` truncation explicit ("显示 5 / 共 6 组") for cross-platform topics, diffusion order, persistent and rising lists; the change section header shows the total number of changes; stat cards are anchor links into `#topics` / `#changes` / `#trend`
+- Data freshness: `brief` records `data_at` (newest snapshot time) and the page header shows 数据时间; an outdated-data banner appears when the newest snapshot is older than 12h (server-side check, `stale_after_hours`) or when the page itself has not been regenerated for 12h (client-side check, so a scheduler that silently stopped is still visible), and archive pages never show it
+- Keyboard shortcuts: `/` focuses the search box, `←` / `→` jump to the previous / next date, `Esc` clears the search
+- Archive landing page redesigned as date cards (weekday, latest badge, stat chips, relative change bar, generated time) with totals in the header; archive pages no longer embed the auto-refresh meta tag — only the latest page refreshes
+- Legacy snapshots carrying placeholder heat (`heat=0` / "热度 0") are normalized when loaded, so older archive pages no longer render "热度 0"
+- Tests: 116 offline tests (+6: collapsible change groups & count badges, `data_at`/stale banner, shortcut/details script, legacy heat cleanup, archive cards & no-refresh archives)
+- Docs: README / SKILL.md updated
+
 ## 0.8.0 (2026-12-22)
 
 - HTML page interactions (all inline, no external dependencies): search box (`#q`), platform filter (`#platform`), result counter and clear button; filters apply across cross-platform topics, change lists, diffusion cards, persistent/rising tables and per-platform Top lists

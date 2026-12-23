@@ -49,7 +49,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1446,12 +1446,33 @@ def _item_key(it: Dict[str, Any]) -> str:
     return key or str(it.get("url") or "")
 
 
+def _sanitize_snapshot(snap: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize legacy placeholder heat values (``heat=0`` / ``"热度 0"``) on load.
+
+    Snapshots written by older versions may still carry the placeholders that
+    ``item()`` now strips, so every reader (diff / trend / brief) normalizes
+    them the same way instead of rendering "热度 0".
+    """
+    for it in snap.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        heat = to_int(it.get("heat"))
+        if heat is not None and heat <= 0:
+            it["heat"] = None
+        label = it.get("heat_label")
+        if isinstance(label, str) and (
+            "None" in label or (it.get("heat") is None and re.search(r"(^|\s)0$", label.strip()))
+        ):
+            it["heat_label"] = None
+    return snap
+
+
 def _load_json(path: str) -> Dict[str, Any]:
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     if not isinstance(data, dict):
         raise ValueError("snapshot is not a JSON object")
-    return data
+    return _sanitize_snapshot(data)
 
 
 def _snapshot_depth(snap: Dict[str, Any]) -> Optional[int]:
@@ -2088,6 +2109,7 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
             if isinstance(it, dict):
                 it["rank_history"] = history.get(_item_key(it), [])
 
+    data_at = max((str(r.get("snapshot_at") or "") for r in latest_results), default="") or None
     cross = cluster_topics(latest_results)
     changes = diff_snapshots(directory, slugs, compare_to="prev", as_of=date_key)
     trend = trend_snapshots(directory, slugs, window=20, as_of=date_key, top=top)
@@ -2110,6 +2132,7 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
         "generated_at": now_iso(),
         "title": title or f"每日热点简报 · {date_display}",
         "date": date_display,
+        "data_at": data_at,
         "dir": root,
         "top": top,
         "summary": summary,
@@ -2271,12 +2294,15 @@ nav.toc{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
 nav.toc a{font-size:13px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;color:var(--muted)}
 nav.toc a:hover{color:var(--accent);border-color:var(--accent);text-decoration:none}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin:18px 0 6px}
-.stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.stat{display:block;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;color:inherit;text-decoration:none;transition:border-color .15s ease}
+.stat:hover{border-color:var(--accent);text-decoration:none}
+.stat:hover .num{color:var(--accent)}
 .stat .num{font-size:22px;font-weight:600;line-height:1.2}
 .stat .lbl{font-size:12px;color:var(--muted);margin-top:2px}
 section{margin-top:30px}
-h2{font-size:18px;margin:0 0 12px;font-weight:600;display:flex;align-items:center;gap:8px}
-h2 .count{font-size:12px;font-weight:500;color:var(--muted);background:var(--chip);border-radius:999px;padding:1px 8px}
+h2{font-size:18px;margin:0 0 12px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+h2 .count,.sub .count{font-size:12px;font-weight:500;color:var(--muted);background:var(--chip);border-radius:999px;padding:1px 8px}
+h3.sub{font-size:14px;margin:14px 0 8px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:12px}
 .topic{font-size:16px;font-weight:600;margin:0 0 6px}
 .badges{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 10px}
@@ -2304,14 +2330,26 @@ tr:last-child td{border-bottom:none}
 .step{display:inline-flex;align-items:center;gap:6px;background:var(--chip);border-radius:999px;padding:3px 10px;font-size:12.5px}
 .step .t{color:var(--muted);font-size:11.5px}
 .arrow{color:var(--muted)}
-.change-group{margin-bottom:10px}
+.change-group{margin-bottom:10px;padding:0}
+details.change-group>summary{list-style:none;cursor:pointer;padding:12px 16px;display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:13.5px;font-weight:600}
+details.change-group>summary::-webkit-details-marker{display:none}
+details.change-group>summary:hover{color:var(--accent)}
+details.change-group>summary .chev{display:inline-block;width:0;height:0;border-left:5px solid var(--muted);border-top:4px solid transparent;border-bottom:4px solid transparent;transition:transform .15s ease;margin-right:2px}
+details.change-group[open]>summary .chev{transform:rotate(90deg)}
+details.change-group[open]>summary{border-bottom:1px solid var(--line)}
+.change-counts{font-weight:500;font-size:12px;color:var(--muted)}
 .change-title{font-size:13.5px;font-weight:600;margin-bottom:6px}
-ul.change-list{list-style:none;margin:0 0 8px;padding:0;display:grid;gap:4px;font-size:13px}
+ul.change-list{list-style:none;margin:0;padding:10px 16px 8px 18px;display:grid;gap:4px;font-size:13px}
 .tag{display:inline-block;font-size:11.5px;border-radius:6px;padding:0 6px;margin-right:6px;background:var(--ok-soft);color:var(--ok)}
 .tag.drop{background:var(--warn-soft);color:var(--warn)}
 .tag.move{background:var(--accent-soft);color:var(--accent)}
 .note{color:var(--muted);font-size:13px}
 .empty{color:var(--muted);font-size:13px;margin:0}
+.stale{margin:0 0 6px;padding:10px 14px;border:1px solid var(--warn);background:var(--warn-soft);color:var(--warn);border-radius:12px;font-size:13px;line-height:1.6}
+.stale b{font-weight:600}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;background:var(--chip);border-radius:5px;padding:1px 5px}
+.stale code{background:transparent;border:1px solid var(--warn);padding:0 4px}
+kbd{font:inherit;font-size:11px;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 4px;background:var(--chip);color:var(--muted)}
 [hidden]{display:none!important}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 nav.dates{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;font-size:13px}
@@ -2330,6 +2368,24 @@ nav.dates .archive-tag{font-size:11.5px;padding:1px 8px;border-radius:999px;back
 section{scroll-margin-top:64px}
 footer{margin-top:36px;padding-top:14px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
 @media (max-width:600px){.wrap{padding:18px 14px 40px}h1{font-size:21px}.toolbar{position:static}.toolbar input[type="search"]{flex-basis:100%}.result-count{margin-left:0}}
+"""
+
+_ARCHIVE_CSS = """
+.arch-list{display:grid;gap:12px;margin-top:18px}
+.arch-card{display:block;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;color:inherit;text-decoration:none;transition:border-color .15s ease}
+.arch-card:hover{border-color:var(--accent);text-decoration:none}
+.arch-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.arch-date{font-size:17px;font-weight:600;letter-spacing:.01em}
+.arch-week{color:var(--muted);font-size:12.5px}
+.arch-go{margin-left:auto;color:var(--accent);font-size:13px;white-space:nowrap}
+.arch-chips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 9px}
+.chip{font-size:12px;background:var(--chip);color:var(--muted);border-radius:999px;padding:2px 9px;white-space:nowrap}
+.chip b{color:var(--fg);font-weight:600}
+.chip.new b{color:var(--ok)}
+.chip.drop b{color:var(--warn)}
+.arch-bar{height:6px;border-radius:999px;background:var(--chip);overflow:hidden}
+.arch-bar i{display:block;height:100%;background:var(--accent);border-radius:999px;opacity:.75}
+.arch-foot{margin-top:7px;color:var(--muted);font-size:11.5px}
 """
 
 
@@ -2420,7 +2476,10 @@ _BRIEF_JS = r"""
   if (metaRefresh && metaRefresh.parentNode) metaRefresh.parentNode.removeChild(metaRefresh);
   var REFRESH = __REFRESH__;
   var GENERATED = __GENERATED__;
-  var KEY = "social-hot:" + __DATE__;
+  var DATE = __DATE__;
+  var STALE_HOURS = __STALE_HOURS__;
+  var IS_ARCHIVE = __ARCHIVE__;
+  var KEY = "social-hot:" + DATE;
   var qEl = document.getElementById("q");
   var platEl = document.getElementById("platform");
   var countEl = document.getElementById("result-count");
@@ -2445,6 +2504,7 @@ _BRIEF_JS = r"""
     if (!qEl || !platEl) return;
     var q = (qEl.value || "").trim().toLowerCase();
     var plat = platEl.value || "";
+    var active = !!(q || plat);
     var shown = 0, total = 0;
     var items = document.querySelectorAll(".filter-item");
     for (var i = 0; i < items.length; i++) {
@@ -2467,8 +2527,11 @@ _BRIEF_JS = r"""
       for (var k = 0; k < its.length; k++) { if (!its[k].hidden) { any = true; break; } }
       grp.hidden = !any;
       if (!any) { for (var m = 0; m < its.length; m++) its[m].hidden = true; }
+      // Change groups are <details>: reveal matches while filtering, otherwise
+      // fall back to their default state (big lists start collapsed).
+      if (grp.tagName === "DETAILS") grp.open = any && (active || grp.getAttribute("data-open") === "1");
     }
-    if (countEl) countEl.textContent = (q || plat) ? ("显示 " + shown + " / " + total + " 条") : "";
+    if (countEl) countEl.textContent = active ? ("显示 " + shown + " / " + total + " 条") : "";
     if (emptyEl) emptyEl.hidden = shown !== 0;
   }
 
@@ -2486,12 +2549,45 @@ _BRIEF_JS = r"""
     if (clearBtn) clearBtn.addEventListener("click", resetFilters);
     qEl.addEventListener("input", function () { applyFilters(); saveState(); });
     platEl.addEventListener("change", function () { applyFilters(); saveState(); });
-    qEl.addEventListener("keydown", function (ev) {
-      if (ev.key === "Escape") { qEl.value = ""; applyFilters(); saveState(); }
-    });
     applyFilters();
     if (state.g === GENERATED && state.y) {
       try { window.scrollTo(0, state.y); } catch (e) {}
+    }
+  }
+
+  document.addEventListener("keydown", function (ev) {
+    var t = ev.target || {};
+    var tag = (t.tagName || "").toUpperCase();
+    var typing = tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || !!t.isContentEditable;
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.key === "/" && !typing && qEl) {
+      ev.preventDefault();
+      qEl.focus();
+      qEl.select();
+      return;
+    }
+    if (ev.key === "Escape") {
+      if (qEl && qEl.value) { qEl.value = ""; applyFilters(); saveState(); }
+      if (typing && t.blur) t.blur();
+      return;
+    }
+    if (!typing && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+      var link = document.querySelector(ev.key === "ArrowLeft"
+        ? 'nav.dates a[rel="prev"]' : 'nav.dates a[rel="next"]');
+      if (link) { ev.preventDefault(); window.location.href = link.href; }
+    }
+  });
+
+  var staleEl = document.getElementById("stale");
+  var staleAge = document.getElementById("stale-age");
+  if (staleEl && !IS_ARCHIVE && STALE_HOURS > 0) {
+    var genMs = Date.parse(GENERATED);
+    var ageH = isNaN(genMs) ? 0 : (Date.now() - genMs) / 3600000;
+    if (ageH > STALE_HOURS) {
+      var hrs = Math.floor(ageH);
+      var label = hrs >= 24 ? (Math.floor(hrs / 24) + " 天 " + (hrs % 24) + " 小时") : (hrs + " 小时");
+      if (staleAge) staleAge.textContent = label;
+      staleEl.hidden = false;
     }
   }
 
@@ -2520,12 +2616,47 @@ _BRIEF_JS = r"""
 """
 
 
+def _count_badge(shown: int, total: int, unit: str = "条") -> str:
+    """Section count chip that makes truncation explicit ("显示 5 / 共 6 组")."""
+    label = f"显示 {shown} / 共 {total} {unit}" if shown < total else f"共 {total} {unit}"
+    return f'<span class="count">{_esc(label)}</span>'
+
+
 def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
-                      dates: Optional[List[str]] = None, archive_mode: bool = False) -> str:
-    """Render the daily brief as a self-contained, regenerable HTML page."""
+                      dates: Optional[List[str]] = None, archive_mode: bool = False,
+                      stale_after_hours: int = 12,
+                      now: Optional[datetime] = None) -> str:
+    """Render the daily brief as a self-contained, regenerable HTML page.
+
+    ``stale_after_hours`` controls the "data may be outdated" banner: the
+    server-side check compares the newest snapshot time with ``now`` (defaults
+    to the current time), and the same threshold is embedded into the inline
+    script so a page that stops being regenerated flags itself as stale too.
+    """
     s = data["summary"]
     top = data.get("top") or 0
     refresh_tag = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh and refresh > 0 else ""
+    data_at_raw = str(data.get("data_at") or "")
+    stale_hours = 0 if archive_mode else max(0, int(stale_after_hours or 0))
+    stale_server = False
+    stale_age_text = ""
+    if stale_hours > 0 and data_at_raw:
+        data_dt = _parse_iso(data_at_raw)
+        if data_dt is not None:
+            age_minutes = int(((now or datetime.now(CN_TZ)) - data_dt).total_seconds() // 60)
+            if age_minutes > stale_hours * 60:
+                stale_server = True
+                stale_age_text = _fmt_span(age_minutes)
+    stale_html = ""
+    if stale_hours > 0:
+        recent = f"（最近快照 {_esc(_short_time(data_at_raw))}）" if data_at_raw else ""
+        hidden_attr = "" if stale_server else " hidden"
+        stale_html = (
+            f'<div class="stale" id="stale" role="status"{hidden_attr}>'
+            f'<b>数据已有 <span id="stale-age">{_esc(stale_age_text)}</span>未更新</b>{recent}。'
+            "定时任务可能没有在运行，可用 <code>social-hot schedule status</code> 检查，"
+            "或重新执行 <code>schedule install</code>。</div>\n"
+        )
 
     current_date = data.get("date")
     date_nav_html = ""
@@ -2579,17 +2710,18 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
     )
 
     stats = [
-        ("跨平台热议", s["cross_platform_topics"]),
-        ("新上榜", s["new_items"]),
-        ("掉榜", s["dropped_items"]),
-        ("排名变化", s["moved_items"]),
-        ("持续在榜", s["persistent_items"]),
-        ("热度上升", s["rising_items"]),
-        ("跨平台扩散", s["diffusion_topics"]),
+        ("跨平台热议", s["cross_platform_topics"], "#topics"),
+        ("新上榜", s["new_items"], "#changes"),
+        ("掉榜", s["dropped_items"], "#changes"),
+        ("排名变化", s["moved_items"], "#changes"),
+        ("持续在榜", s["persistent_items"], "#trend"),
+        ("热度上升", s["rising_items"], "#trend"),
+        ("跨平台扩散", s["diffusion_topics"], "#trend"),
     ]
     stat_html = "".join(
-        f'<div class="stat"><div class="num">{_esc(num)}</div><div class="lbl">{_esc(lbl)}</div></div>'
-        for lbl, num in stats
+        f'<a class="stat" href="{_esc(href)}"><div class="num">{_esc(num)}</div>'
+        f'<div class="lbl">{_esc(lbl)}</div></a>'
+        for lbl, num, href in stats
     )
 
     # 1. cross-platform topics
@@ -2638,8 +2770,7 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
                 f'<li class="filter-item" data-search="{_esc(_search_text("掉榜", it["title"]))}">'
                 f'<span class="tag drop">掉榜</span>原 #{_esc(it["prev_rank"])} {_html_link(it["title"], it.get("url"))}</li>'
             )
-        moved = r["moved"][:top] if top else r["moved"]
-        for it in moved:
+        for it in r["moved"]:
             arrow = "↑" if it["delta"] > 0 else "↓"
             rows.append(
                 f'<li class="filter-item" data-search="{_esc(_search_text(it["title"]))}">'
@@ -2648,12 +2779,28 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
             )
         depth_badge = (f'<span class="badge plain">{_esc(_depth_note(r))}</span>'
                        if r.get("truncated") else "")
+        up_n = sum(1 for it in r["moved"] if it["delta"] > 0)
+        down_n = len(r["moved"]) - up_n
+        count_bits = []
+        if r["new"]:
+            count_bits.append(f"新上榜 {len(r['new'])}")
+        if r["dropped"]:
+            count_bits.append(f"掉榜 {len(r['dropped'])}")
+        if up_n:
+            count_bits.append(f"上升 {up_n}")
+        if down_n:
+            count_bits.append(f"下降 {down_n}")
+        counts_html = f'<span class="change-counts">{" · ".join(count_bits)}</span>' if count_bits else ""
+        # Long change lists start collapsed so they don't bury the rest of the page.
+        default_open = len(rows) <= 8
         change_parts.append(
-            f'<div class="card change-group filter-group" data-platforms="{_esc(r["platform"])}" '
-            f'data-search="{_esc(_search_text(r["name"], r["platform"]))}">'
-            f'<div class="change-title">{_esc(r["name"])} '
-            f'<span class="badge plain">{_esc(r["platform"])}</span>{depth_badge}</div>'
-            f'<ul class="change-list">{"".join(rows)}</ul></div>'
+            f'<details class="card change-group filter-group" data-platforms="{_esc(r["platform"])}" '
+            f'data-search="{_esc(_search_text(r["name"], r["platform"]))}" '
+            f'data-open="{1 if default_open else 0}"{" open" if default_open else ""}>'
+            f'<summary class="change-title"><span class="chev" aria-hidden="true"></span>'
+            f'{_esc(r["name"])} <span class="badge plain">{_esc(r["platform"])}</span>'
+            f'{counts_html}{depth_badge}</summary>'
+            f'<ul class="change-list">{"".join(rows)}</ul></details>'
         )
     changes_html = "".join(change_parts) or '<p class="empty">各平台与上一份快照相比无变化，或仅有 1 份快照（暂无对比基线）。</p>'
 
@@ -2779,16 +2926,27 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
     notes.append('<p class="note">新上榜 / 掉榜按两次快照的共同深度截断后比较，避免榜单条数变化被误判为名次变化。</p>')
     notes.append('<p class="note">跨平台聚类、扩散顺序与趋势均为启发式结果，引用前请核对原始标题与链接。</p>')
     notes.append('<p class="note">各平台榜单中的小折线为近 12 份快照的排名轨迹（越靠上排名越高；断点表示该份快照未上榜）。</p>')
+    notes.append('<p class="note">快捷键：<kbd>/</kbd> 聚焦搜索，<kbd>←</kbd> / <kbd>→</kbd> 切换上一期 / 下一期，'
+                 '<kbd>Esc</kbd> 清除搜索；「新上榜与排名变化」中条目较多的平台默认折叠，点击平台名展开。</p>')
 
     refresh_note = (f" · 页面每 {int(refresh)} 秒自动刷新（保持筛选与滚动位置）"
                     if refresh and refresh > 0 else "")
     generated_raw = str(data["generated_at"])
     generated = _esc(generated_raw)
+    gen_short = generated_raw[:16].replace("T", " ")
+    data_at_html = f' · 数据时间 {_esc(_short_time(data_at_raw))}' if data_at_raw else ""
     title = _esc(data["title"])
     script = (_BRIEF_JS
               .replace("__REFRESH__", str(int(refresh) if refresh and refresh > 0 else 0))
               .replace("__GENERATED__", json.dumps(generated_raw))
-              .replace("__DATE__", json.dumps(str(data.get("date") or ""))))
+              .replace("__DATE__", json.dumps(str(data.get("date") or "")))
+              .replace("__STALE_HOURS__", str(stale_hours))
+              .replace("__ARCHIVE__", "true" if archive_mode else "false"))
+    cross_badge = _count_badge(len(cross), len(data["cross_platform"]), "组")
+    change_total = s["new_items"] + s["dropped_items"] + s["moved_items"]
+    diffusion_badge = _count_badge(len(diffusion), int(s.get("diffusion_topics", len(data["trend"]["diffusion"]))), "组")
+    persistent_badge = _count_badge(len(persistent_rows), int(s.get("persistent_items", len(persistent_rows))), "条")
+    rising_badge = _count_badge(len(rising_rows), int(s.get("rising_items", len(rising_rows))), "条")
     meta_head = (
         f'<meta name="description" content="{_esc(description)}">\n'
         f'<meta name="social-hot-generated" content="{generated}">\n'
@@ -2807,21 +2965,22 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         '<header class="top">\n'
         '<p class="eyebrow">social-hot · 每日热点简报</p>\n'
         f"<h1>{title}</h1>\n"
-        f'<p class="meta">日期 {_esc(data["date"])} · 生成时间 {generated} · '
+        f'<p class="meta">日期 {_esc(data["date"])}{data_at_html} · 生成于 {_esc(gen_short)} · '
         f'收录 {_esc(s["platforms_included"])}/{_esc(s["platforms_total"])} 个平台 · '
         f'共 {_esc(s["items_total"])} 条</p>\n'
         '<nav class="toc" aria-label="页面导航"><a href="#topics">跨平台热议</a><a href="#changes">新上榜与变化</a>'
         '<a href="#trend">趋势亮点</a><a href="#platforms">各平台榜单</a><a href="#notes">数据说明</a></nav>\n'
         f"{date_nav_html}"
         "</header>\n"
+        f"{stale_html}"
         f"{toolbar_html}"
         f'<div class="stats">{stat_html}</div>\n'
-        f'<section id="topics"><h2>跨平台热议话题 <span class="count">{len(data["cross_platform"])} 组</span></h2>{cross_html}</section>\n'
-        f'<section id="changes"><h2>新上榜与排名变化 <span class="count">较上一份快照</span></h2>{changes_html}</section>\n'
+        f'<section id="topics"><h2>跨平台热议话题 {cross_badge}</h2>{cross_html}</section>\n'
+        f'<section id="changes"><h2>新上榜与排名变化 <span class="count">较上一份快照 · 共 {change_total} 条</span></h2>{changes_html}</section>\n'
         '<section id="trend"><h2>趋势亮点</h2>\n'
-        f'<h3 style="font-size:14px;margin:14px 0 8px;font-weight:600">跨平台扩散顺序</h3>{diffusion_html}\n'
-        f'<h3 style="font-size:14px;margin:18px 0 8px;font-weight:600">持续在榜</h3>{persistent_html}\n'
-        f'<h3 style="font-size:14px;margin:18px 0 8px;font-weight:600">热度增速</h3>{rising_html}\n'
+        f'<h3 class="sub">跨平台扩散顺序 {diffusion_badge}</h3>{diffusion_html}\n'
+        f'<h3 class="sub">持续在榜 {persistent_badge}</h3>{persistent_html}\n'
+        f'<h3 class="sub">热度增速 {rising_badge}</h3>{rising_html}\n'
         "</section>\n"
         f'<section id="platforms"><h2>各平台 Top {_esc(top)}</h2>{platforms_html}</section>\n'
         f'<section id="notes"><h2>数据说明</h2>{"".join(notes)}</section>\n'
@@ -2878,23 +3037,61 @@ def _save_archive_manifest(archive_dir: str, entries: Dict[str, Dict[str, Any]])
     return path
 
 
+_WEEKDAYS_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _weekday_cn(date_text: str) -> str:
+    try:
+        return _WEEKDAYS_CN[datetime.strptime(date_text, "%Y-%m-%d").weekday()]
+    except (TypeError, ValueError):
+        return ""
+
+
 def render_archive_index(entries: List[Dict[str, Any]], latest_date: Optional[str] = None) -> str:
-    """Render the archive landing page listing every brief date."""
+    """Render the archive landing page: one card per brief date with key stats."""
     ordered = sorted(entries, key=lambda x: str(x.get("date") or ""), reverse=True)
-    rows = []
-    for e in ordered:
+    if latest_date is None and ordered:
+        latest_date = str(ordered[0].get("date") or "")
+
+    def _int(entry: Dict[str, Any], key: str) -> int:
+        try:
+            return int(entry.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    changes_list = [_int(e, "new_items") + _int(e, "dropped_items") + _int(e, "moved_items") for e in ordered]
+    max_changes = max(changes_list) if changes_list else 0
+    cards = []
+    for e, changes in zip(ordered, changes_list):
         date = str(e.get("date") or "")
+        weekday = _weekday_cn(date)
         latest_badge = ' <span class="badge">最新</span>' if latest_date and date == latest_date else ""
-        rows.append(
-            f'<tr><td><a href="{_esc(date)}.html">{_esc(date)}</a>{latest_badge}</td>'
-            f'<td>{_esc(e.get("generated_at") or "-")}</td>'
-            f'<td>{_esc(e.get("platforms_included", "-"))}/{_esc(e.get("platforms_total", "-"))}</td>'
-            f'<td>{_esc(e.get("items_total", "-"))}</td>'
-            f'<td>{_esc(e.get("cross_platform_topics", "-"))}</td>'
-            f'<td>{_esc(e.get("new_items", "-"))}</td>'
-            f'<td>{_esc(e.get("dropped_items", "-"))}</td></tr>'
+        pct = int(round(100.0 * changes / max_changes)) if max_changes else 0
+        if changes > 0:
+            pct = max(pct, 4)
+        gen_short = str(e.get("generated_at") or "")[:16].replace("T", " ") or "-"
+        cards.append(
+            f'<a class="arch-card" href="{_esc(date)}.html">'
+            f'<div class="arch-head"><span class="arch-date">{_esc(date)}</span>'
+            f'<span class="arch-week">{_esc(weekday)}</span>{latest_badge}'
+            '<span class="arch-go">查看简报 →</span></div>'
+            '<div class="arch-chips">'
+            f'<span class="chip">平台 <b>{_esc(e.get("platforms_included", "-"))}/{_esc(e.get("platforms_total", "-"))}</b></span>'
+            f'<span class="chip">收录 <b>{_esc(e.get("items_total", "-"))}</b> 条</span>'
+            f'<span class="chip">跨平台热议 <b>{_esc(e.get("cross_platform_topics", "-"))}</b></span>'
+            f'<span class="chip new">新上榜 <b>{_esc(e.get("new_items", "-"))}</b></span>'
+            f'<span class="chip drop">掉榜 <b>{_esc(e.get("dropped_items", "-"))}</b></span>'
+            f'<span class="chip">持续在榜 <b>{_esc(e.get("persistent_items", "-"))}</b></span>'
+            f'<span class="chip">热度上升 <b>{_esc(e.get("rising_items", "-"))}</b></span>'
+            '</div>'
+            f'<div class="arch-bar" title="较上一份快照共 {changes} 条变化">'
+            f'<i style="width:{pct}%"></i></div>'
+            f'<div class="arch-foot">生成于 {_esc(gen_short)}</div></a>'
         )
-    body = "".join(rows) or '<tr><td colspan="7" class="note">暂无归档。</td></tr>'
+    body = "".join(cards) or '<p class="empty">暂无归档。</p>'
+    total_items = sum(_int(e, "items_total") for e in ordered)
+    total_topics = sum(_int(e, "cross_platform_topics") for e in ordered)
+    latest_text = f" · 最新一期 {latest_date}" if latest_date else ""
     desc = f"social-hot 每日热点简报历史归档，共 {len(ordered)} 期。"
     return (
         "<!DOCTYPE html>\n"
@@ -2902,14 +3099,12 @@ def render_archive_index(entries: List[Dict[str, Any]], latest_date: Optional[st
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"<title>每日热点简报 · 历史归档</title>\n"
         f'<meta name="description" content="{_esc(desc)}">\n'
-        f"<style>{_BRIEF_CSS}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
+        f"<style>{_BRIEF_CSS}{_ARCHIVE_CSS}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
         '<header class="top"><p class="eyebrow">social-hot · 历史归档</p>\n'
         "<h1>每日热点简报 · 历史归档</h1>\n"
-        f'<p class="meta">共 {len(ordered)} 期 · 点击日期查看当日简报 · '
-        '<a href="../index.html">← 返回最新一期</a></p></header>\n'
-        '<div class="scroll"><table><thead><tr><th>日期</th><th>生成时间</th><th>平台</th><th>条数</th>'
-        "<th>跨平台热议</th><th>新上榜</th><th>掉榜</th></tr></thead><tbody>"
-        + body + "</tbody></table></div>\n"
+        f'<p class="meta">共 {len(ordered)} 期{latest_text} · 累计收录 {total_items} 条 · '
+        f'累计跨平台热议 {total_topics} 组 · <a href="../index.html">查看最新一期 →</a></p></header>\n'
+        f'<div class="arch-list">{body}</div>\n'
         f'<footer>由 social-hot v{_esc(__version__)} 生成 · 生成于 {_esc(now_iso())}</footer>\n'
         "</div>\n</body>\n</html>\n"
     )
@@ -2943,7 +3138,8 @@ def write_brief_html_bundle(out_dir: str, data: Dict[str, Any], *, refresh: int 
                     if os.path.exists(os.path.join(archive_dir, f"{d}.html"))} | set(datas.keys()))
     written_archives: List[str] = []
     for date_display in sorted(datas.keys()):
-        page = render_brief_html(datas[date_display], refresh=refresh, dates=dates, archive_mode=True)
+        # Archive pages are static snapshots of a past date: never auto-refresh them.
+        page = render_brief_html(datas[date_display], refresh=0, dates=dates, archive_mode=True)
         path = os.path.join(archive_dir, f"{date_display}.html")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(page)

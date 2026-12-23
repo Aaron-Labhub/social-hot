@@ -18,7 +18,7 @@
 - **跨平台话题聚类**：`fetch all` 自动把同一话题在多平台同时上榜的条目归为一组（支持 `#话题#` 标签、短词合并、同平台多条）
 - **快照与变化对比**：`--save-dir` 保存每次抓取（含 `limit`），`--keep N` 自动保留最新 N 份；`diff` 对比相邻两次或首次→最新，列出新上榜 / 掉榜 / 排名变化；对比自动截断到两份快照的共同深度（如 5 条 vs 10 条只比前 5），避免榜单变长被误判为新上榜
 - **趋势分析**：`trend` 基于多份快照计算持续在榜（连续在榜轮次）、热度增速（热度值变化百分比，无热度值时按排名上升）、跨平台扩散顺序（同一话题在各平台首次出现的时间先后）；窗口内深度不一致时按最浅快照的共同深度计算
-- **每日热点简报**：`brief` 从快照目录生成日报（跨平台热议、新上榜/掉榜/排名变化、趋势亮点、各平台 Top N、数据说明），支持 Markdown / JSON / 自包含 HTML 网页（搜索与平台筛选、排名 sparkline、刷新保持筛选与滚动位置、历史归档与日期切换）
+- **每日热点简报**：`brief` 从快照目录生成日报（跨平台热议、新上榜/掉榜/排名变化、趋势亮点、各平台 Top N、数据说明），支持 Markdown / JSON / 自包含 HTML 网页（搜索与平台筛选、排名 sparkline、变化列表折叠、刷新保持筛选与滚动位置、数据过期提醒、键盘快捷键、历史归档卡片与日期切换）
 - **内置定时调度**：`schedule install` 直接写入系统级计划任务（macOS launchd / Linux crontab，不依赖任何外部调度平台）：每天定时抓取快照并重新生成同一份 `index.html`；`--proxy` 会写入定时抓取命令（推荐 `--proxy auto`）；`schedule status` / `schedule uninstall` 查看与卸载
 - **可控网络**：默认直连（忽略环境变量代理）；`--proxy auto` 自动读取系统代理（macOS `scutil --proxy` → `HTTPS_PROXY`/`HTTP_PROXY` → 探测本地 7897/7890/1087/10809），海外平台走代理、国内直连；也可用单 URL 或 `scope=URL` 分流规则；`--proxy` 可放在子命令前或后；429 尊重 `Retry-After` 退避
 - **可诊断**：`doctor` 查看凭据与路由就绪状态，`doctor --live` 逐平台真实探测并给出耗时与错误码（单次请求、严格超时、不重试）
@@ -310,16 +310,16 @@ export THREADS_ACCESS_TOKEN="..."
 - 深度对齐：`diff` 只比较两份快照都能观测到的排名（`min(depth)`）；`trend` / `diffusion` 只使用窗口内最浅快照的深度（平台级 `depth` / `truncated`），因此榜单从 5 条扩到 10 条不会产生假的新上榜、假持续在榜或假扩散。
 - 平台 `status`：`ok`（≥2 份快照）、`baseline`（仅 1 份）、`no_snapshot`（无快照）。
 
-`brief` 输出 `{generated_at, title, date, dir, top, summary, missing, cross_platform, changes, trend:{platforms, diffusion}, platforms}`：`platforms` 为当日各平台最新快照（每个 item 额外带 `rank_history`：近 12 份快照的排名序列，未上榜为 `null`），`cross_platform` 为当日跨平台聚类，`changes` 为 `diff` 的每平台结果（截至当日），`trend` 复用 `trend` 的分析结果，`missing` 为当日无快照的平台。
+`brief` 输出 `{generated_at, title, date, data_at, dir, top, summary, missing, cross_platform, changes, trend:{platforms, diffusion}, platforms}`：`data_at` 为当日收录平台中最新的快照时间，`platforms` 为当日各平台最新快照（每个 item 额外带 `rank_history`：近 12 份快照的排名序列，未上榜为 `null`），`cross_platform` 为当日跨平台聚类，`changes` 为 `diff` 的每平台结果（截至当日），`trend` 复用 `trend` 的分析结果，`missing` 为当日无快照的平台。旧快照里的占位热度（`heat=0` / `热度 0`）在读取时统一清洗为无热度值。
 
-`--format html` 渲染同一份数据的自包含网页（内联 CSS 与 JS，无外部依赖，支持浅色/深色主题）：包含统计卡片、搜索框与平台筛选、跨平台热议、新上榜与排名变化、跨平台扩散顺序、持续在榜与热度增速表格、各平台 Top N 卡片（含近 12 份快照的排名 sparkline）、数据说明；页头有日期切换（上一期/下一期/历史归档），页脚显示生成时间。默认写入 `--output-dir` 下的 `index.html`，并同时归档到 `archive/<日期>.html`（附 `archive/manifest.json` 与 `archive/index.html` 索引页）；定时任务每次运行覆盖更新 `index.html` 并新增当日归档。`--refresh N` 写入 `<meta http-equiv="refresh">` 供无 JS 客户端使用；有 JS 时由脚本接管，定时检查 `social-hot-generated` 版本，只在数据变化时重载，并在 `sessionStorage` 保存/恢复搜索词、平台筛选与滚动位置。所有动态文本做 HTML 转义，非 `http(s)` 链接不会生成 `href`。
+`--format html` 渲染同一份数据的自包含网页（内联 CSS 与 JS，无外部依赖，支持浅色/深色主题）：包含可点击跳转的统计卡片、搜索框与平台筛选、跨平台热议、新上榜与排名变化、跨平台扩散顺序、持续在榜与热度增速表格、各平台 Top N 卡片（含近 12 份快照的排名 sparkline）、数据说明；页头有数据时间与日期切换（上一期/下一期/历史归档），页脚显示生成时间。章节计数会标明截断（如「显示 5 / 共 6 组」）；「新上榜与排名变化」按平台渲染为可折叠卡片（摘要行显示新上榜/掉榜/上升/下降数量），超过 8 条的组默认折叠，筛选时自动展开命中项；统计卡片可点击跳到对应章节；快捷键 `/` 聚焦搜索、`←` / `→` 切换上/下一期、`Esc` 清除搜索。数据过期提醒：最新快照超过 12 小时（或页面超过 12 小时未被重新生成）时显示提示横幅，归档页不显示。默认写入 `--output-dir` 下的 `index.html`，并同时归档到 `archive/<日期>.html`（附 `archive/manifest.json` 与卡片式 `archive/index.html` 索引页：星期、最新标记、统计标签、变化量条）；定时任务每次运行覆盖更新 `index.html` 并新增当日归档。`--refresh N` 只写入最新页的 `<meta http-equiv="refresh">`（归档页不自动刷新）供无 JS 客户端使用；有 JS 时由脚本接管，定时检查 `social-hot-generated` 版本，只在数据变化时重载，并在 `sessionStorage` 保存/恢复搜索词、平台筛选与滚动位置。所有动态文本做 HTML 转义，非 `http(s)` 链接不会生成 `href`。
 
 `doctor --live` 输出 `{version, generated_at, timeout, proxy_rules, proxy_auto, summary:{total, ok, failed}, platforms:[...]}`，每个平台含 `ready`、`mode`、`status`、`latency_ms`、`count`、`backend`、`error_code`、`error`；`proxy_auto` 记录 `auto` 是否启用、解析出的代理与来源（`scutil` / 环境变量 / `port-probe`）。
 
 ## 已知限制
 
 1. **热度口径不统一**：抖音/快手为热度值，微博为热度，知乎为「万热度」，小红书为搜索人数，X/公众号无热度。**不可跨平台比较数值**。
-2. **置顶/推广位**：抖音、微博、快手榜单可能返回重复的 `platform_rank`；置顶条目的占位热度（`heat=0`）会被视为无热度值，不再显示「热度 0」。
+2. **置顶/推广位**：抖音、微博、快手榜单可能返回重复的 `platform_rank`；置顶条目的占位热度（`heat=0`）会被视为无热度值，不再显示「热度 0」；旧版本写下的快照在读取时也会按同一规则清洗。
 3. **X 为美国区趋势**，非全球榜；FxTwitter 接口可能限流返回空数组，此时依次回退 trends24.in（常 403）与 getdaytrends.com（按 `--region` 请求对应国家页，如 `/united-states/`）；**微信公众号**为精选文章推荐流，不是严格热榜。
 4. **TikTok** 免费源 TikWM 直连可能被 Cloudflare 拦截（HTTP 403），使用 `--proxy auto` 或代理规则通常可恢复。
 5. **YouTube** 已下线公开 trending 页（现在会重定向到首页），免费 HTML 兜底不再可用；请在 Google Cloud 启用 YouTube Data API v3 并设置 `YOUTUBE_API_KEY`，否则返回 `missing_token`。**Reddit** 公开 `hot.json` 对云/代理 IP 常返回 403/429，推荐在 reddit.com/prefs/apps 创建免费 script 应用并设置 `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET`；未配置时会返回带配置提示的 `http_403`。

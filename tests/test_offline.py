@@ -1638,5 +1638,130 @@ class BriefV08Tests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertIn('href="archive/index.html"', root)
 
 
+class BriefV09Tests(_SnapshotFactoryMixin, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-v09-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self._build()
+
+    def _it(self, rank, title, heat=None, **extra):
+        return hot.item(rank, title, f"https://example.com/{rank}", heat=heat, **extra)
+
+    def _build(self):
+        # bilibili: 10 -> 10 items, 7 new + 7 dropped (14 rows, starts collapsed)
+        self.write_snapshot("bilibili", "20261218T100000000000", "2026-12-18T10:00:00+08:00", [
+            self._it(1, "苹果", 1000), self._it(2, "香蕉", 900), self._it(3, "葡萄", 800),
+            self._it(4, "旧题D", 700), self._it(5, "旧题E", 600), self._it(6, "旧题F", 500),
+            self._it(7, "旧题G", 400), self._it(8, "旧题H", 300)], limit=8)
+        self.write_snapshot("bilibili", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            self._it(1, "苹果", 1000), self._it(2, "香蕉", 900), self._it(3, "葡萄", 800),
+            self._it(4, "旧题D", 700), self._it(5, "旧题E", 600), self._it(6, "旧题F", 500),
+            self._it(7, "旧题G", 400), self._it(8, "旧题H", 300), self._it(9, "旧题I", 200),
+            self._it(10, "旧题J", 100)], limit=10)
+        self.write_snapshot("bilibili", "20261219T100000000000", "2026-12-19T10:00:00+08:00", [
+            self._it(1, "苹果", 1500), self._it(2, "香蕉", 1000), self._it(3, "葡萄", 900),
+            self._it(4, "新题K1", 800), self._it(5, "新题K2", 700), self._it(6, "新题K3", 600),
+            self._it(7, "新题K4", 500), self._it(8, "新题K5", 400), self._it(9, "新题K6", 300),
+            {"rank": 10, "title": "置顶占位", "url": "https://example.com/z", "heat": 0,
+             "heat_label": "热度 0"}], limit=10)
+        # weibo: same 3 topics, no changes between its two snapshots
+        self.write_snapshot("weibo", "20261219T093000000000", "2026-12-19T09:30:00+08:00", [
+            self._it(1, "苹果", 9000), self._it(2, "香蕉", 8000), self._it(3, "葡萄", 7000)], limit=3)
+        self.write_snapshot("weibo", "20261219T103000000000", "2026-12-19T10:30:00+08:00", [
+            self._it(1, "苹果", 9500), self._it(2, "香蕉", 8100), self._it(3, "葡萄", 7000)], limit=3)
+        # douyin: small change group (2 rows, starts expanded)
+        self.write_snapshot("douyin", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            self._it(1, "甲方", 500), self._it(2, "乙方", 400)], limit=2)
+        self.write_snapshot("douyin", "20261219T100000000000", "2026-12-19T10:00:00+08:00", [
+            self._it(1, "甲方", 520), self._it(2, "丙方", 300)], limit=2)
+
+    def test_count_badge(self):
+        self.assertEqual(hot._count_badge(5, 6, "组"), '<span class="count">显示 5 / 共 6 组</span>')
+        self.assertEqual(hot._count_badge(3, 3, "条"), '<span class="count">共 3 条</span>')
+
+    def test_collapsible_changes_and_count_badges(self):
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=1)
+        html_text = hot.render_brief_html(data, stale_after_hours=0)
+        # stat cards are anchor links into the page sections
+        self.assertIn('<a class="stat" href="#topics">', html_text)
+        self.assertIn('<a class="stat" href="#changes">', html_text)
+        self.assertIn('<a class="stat" href="#trend">', html_text)
+        # top=1 truncates the 3 cross-platform topics / diffusion groups
+        self.assertEqual(html_text.count("显示 1 / 共 3 组"), 2)
+        # big change group (14 rows) starts collapsed, small one (2 rows) stays open
+        self.assertIn('data-platforms="bilibili" data-search="b站 bilibili" data-open="0">', html_text)
+        self.assertIn('data-platforms="douyin" data-search="抖音 douyin" data-open="1" open>', html_text)
+        self.assertIn('<span class="change-counts">新上榜 7 · 掉榜 7</span>', html_text)
+        self.assertIn('<span class="change-counts">新上榜 1 · 掉榜 1</span>', html_text)
+        self.assertIn("较上一份快照 · 共 16 条", html_text)
+        # section counts are explicit when trend lists are truncated by --top
+        self.assertIn("显示 3 / 共 7 条", html_text)  # persistent rows vs totals
+        self.assertIn("显示 3 / 共 6 条", html_text)  # rising rows vs totals
+
+    def test_data_at_and_stale_banner(self):
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3)
+        self.assertEqual(data["data_at"], "2026-12-19T10:30:00+08:00")
+        fresh = hot.render_brief_html(data, stale_after_hours=12,
+                                      now=hot._parse_iso("2026-12-19T15:00:00+08:00"))
+        self.assertIn('id="stale" role="status" hidden', fresh)
+        self.assertIn("数据时间 12-19 10:30", fresh)
+        stale = hot.render_brief_html(data, stale_after_hours=12,
+                                      now=hot._parse_iso("2026-12-20T12:00:00+08:00"))
+        self.assertIn('<div class="stale" id="stale" role="status">', stale)
+        self.assertIn('<span id="stale-age">1 天 1 小时</span>未更新', stale)
+        # archive pages are historical: never flagged as stale
+        archived = hot.render_brief_html(data, archive_mode=True, stale_after_hours=12,
+                                         now=hot._parse_iso("2026-12-25T12:00:00+08:00"))
+        self.assertNotIn('id="stale"', archived)
+
+    def test_inline_script_has_shortcuts_and_details_logic(self):
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3)
+        html_text = hot.render_brief_html(data, refresh=30)
+        self.assertIn('ev.key === "/"', html_text)
+        self.assertIn("nav.dates a[rel=\"prev\"]", html_text)
+        self.assertIn('grp.tagName === "DETAILS"', html_text)
+        self.assertIn('grp.getAttribute("data-open") === "1"', html_text)
+        self.assertIn("var STALE_HOURS = 12;", html_text)
+        self.assertIn("var IS_ARCHIVE = false;", html_text)
+        self.assertIn("<kbd>/</kbd>", html_text)
+        self.assertIn("点击平台名展开", html_text)
+        self.assertNotIn("__STALE_HOURS__", html_text)
+        self.assertNotIn("__ARCHIVE__", html_text)
+
+    def test_legacy_heat_zero_is_cleaned_on_load(self):
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=10)
+        bili = next(r for r in data["platforms"] if r["platform"] == "bilibili")
+        pinned = next(it for it in bili["items"] if it["title"] == "置顶占位")
+        self.assertIsNone(pinned["heat"])
+        self.assertIsNone(pinned["heat_label"])
+        html_text = hot.render_brief_html(data, stale_after_hours=0)
+        self.assertNotIn("热度 0", html_text)
+
+    def test_archive_bundle_cards_and_no_refresh_on_archives(self):
+        out = os.path.join(self.tmp, "web")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = hot.main(["brief", "--dir", self.tmp, "--date", "2026-12-19", "--top", "3",
+                           "--format", "html", "--output-dir", out, "--archive-all", "--refresh", "60"])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out, "index.html"), "r", encoding="utf-8") as fh:
+            root = fh.read()
+        self.assertIn('<meta http-equiv="refresh" content="60">', root)
+        with open(os.path.join(out, "archive", "2026-12-19.html"), "r", encoding="utf-8") as fh:
+            archived = fh.read()
+        self.assertNotIn('<meta http-equiv="refresh"', archived)
+        self.assertNotIn('id="stale"', archived)  # archive pages are never flagged as stale
+        self.assertIn("var IS_ARCHIVE = true;", archived)
+        with open(os.path.join(out, "archive", "index.html"), "r", encoding="utf-8") as fh:
+            archive_index = fh.read()
+        self.assertIn('class="arch-card" href="2026-12-19.html"', archive_index)
+        self.assertIn('class="arch-card" href="2026-12-18.html"', archive_index)
+        self.assertIn("周六", archive_index)
+        self.assertIn("最新", archive_index)
+        self.assertIn("累计收录", archive_index)
+        self.assertIn('href="../index.html"', archive_index)
+        self.assertIn('class="arch-bar"', archive_index)
+        self.assertNotIn("<table>", archive_index)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
