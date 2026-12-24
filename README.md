@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml/badge.svg)](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-0.15.0-blue)
+![Version](https://img.shields.io/badge/version-0.15.1-blue)
 
 支持平台：**B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads、Google Trends、Hacker News、GitHub、Bluesky、Mastodon、Wikipedia、App Store、Steam**（20 个主流平台）+ **RSS 订阅**（自定义 RSS/Atom 订阅源），共 21 个来源。
 

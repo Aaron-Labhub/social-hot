@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
-"""social-hot: 12-platform public hot-list / trending fetcher (stdlib only).
+"""social-hot: cross-platform hot-list / trending-topic fetcher and notifier (stdlib only).
 
-Platforms
-  Free, zero-config : bilibili douyin weibo zhihu xiaohongshu kuaishou wechat x
-  Free best-effort  : tiktok (TikWM), youtube (trending HTML), reddit (public JSON)
-  Official key      : youtube (YOUTUBE_API_KEY), reddit (REDDIT_CLIENT_ID/SECRET),
-                      threads (THREADS_ACCESS_TOKEN)
+Sources (21)
+  Key-free         : bilibili douyin weibo zhihu xiaohongshu kuaishou wechat x
+                     google_trends hackernews github bluesky mastodon wikipedia appstore steam
+  Best-effort free : tiktok (TikWM; direct requests are often blocked — a proxy helps)
+  Official key     : youtube (YOUTUBE_API_KEY), reddit (REDDIT_CLIENT_ID/SECRET, else public JSON),
+                     threads (THREADS_ACCESS_TOKEN)
+  Custom feeds     : rss (RSS 2.0 / Atom / RDF via --rss-feed / --rss-file / rss-feeds.txt)
+
+Webhook push (21 channels; list them with `notify --channels`)
+  cn   : wecom feishu dingtalk bark
+  intl : slack discord telegram whatsapp line viber signal matrix teams googlechat webex mattermost rocketchat
+  push : ntfy pushover gotify
+  json : generic JSON webhook
 
 Usage
   python3 -IB scripts/hot.py platforms
-  python3 -IB scripts/hot.py doctor
+  python3 -IB scripts/hot.py doctor [--live]
   python3 -IB scripts/hot.py fetch bilibili --limit 10
   python3 -IB scripts/hot.py fetch all --limit 5 --format json
   python3 -IB scripts/hot.py fetch all --save-dir snapshots
@@ -17,6 +25,7 @@ Usage
   python3 -IB scripts/hot.py trend --dir snapshots
   python3 -IB scripts/hot.py brief --dir snapshots --top 5
   python3 -IB scripts/hot.py brief --dir snapshots --format html --output-dir web --refresh 300
+  python3 -IB scripts/hot.py notify --channels
   python3 -IB scripts/hot.py notify --dir snapshots --watch AI --dry-run
   python3 -IB scripts/hot.py schedule install --snap-dir snapshots --brief-dir web
 """
@@ -52,7 +61,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.15.0"
+__version__ = "0.15.1"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -4955,21 +4964,8 @@ def _render_watch_html(data: Dict[str, Any], lang: Optional[str] = None) -> Tupl
     return section, _json_for_script(island)
 
 
-def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
-                      dates: Optional[List[str]] = None, archive_mode: bool = False,
-                      stale_after_hours: int = 12,
-                      lang: Optional[str] = None,
-                      now: Optional[datetime] = None) -> str:
-    """Render the daily brief as a self-contained, regenerable HTML page.
-
-    ``stale_after_hours`` controls the "data may be outdated" banner: the
-    server-side check compares the newest snapshot time with ``now`` (defaults
-    to the current time), and the same threshold is embedded into the inline
-    script so a page that stops being regenerated flags itself as stale too.
-    """
-    s = data["summary"]
-    top = data.get("top") or 0
-    lang = _lang_full(lang)
+def _brief_bi(lang: str) -> Callable[[str, str], str]:
+    """Return the bilingual inline-span helper ``bi(zh, en)`` for the active language."""
     zh_cls = "i-zh" if lang == "zh" else "i-zh lang-off"
     en_cls = "i-en" if lang == "en" else "i-en lang-off"
 
@@ -4977,15 +4973,13 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         """Bilingual inline span pair (CSS shows the one matching html[data-lang])."""
         return f'<span class="{zh_cls}">{zh_text}</span><span class="{en_cls}">{en_text}</span>'
 
-    def pn(slug: Any, fallback: str) -> str:
-        return platform_name(str(slug or ""), "en") or fallback
+    return bi
 
-    lang_toggle = (
-        f'<button type="button" id="lang-toggle" class="lang-toggle" aria-pressed="{"true" if lang == "en" else "false"}" '
-        f'title="切换语言 / Switch language">{_esc("中文" if lang == "en" else "EN")}</button>'
-    )
 
-    refresh_tag = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh and refresh > 0 else ""
+def _brief_stale_html(data: Dict[str, Any], lang: str, bi: Callable[[str, str], str], *,
+                      archive_mode: bool, stale_after_hours: int,
+                      now: Optional[datetime]) -> Tuple[str, int]:
+    """Stale-data banner (server-side check) plus the stale threshold embedded in the page."""
     data_at_raw = str(data.get("data_at") or "")
     stale_hours = 0 if archive_mode else max(0, int(stale_after_hours or 0))
     stale_server = False
@@ -5015,8 +5009,11 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
                 "or re-run <code>schedule install</code>."
             ) + "</div>\n"
         )
+    return stale_html, stale_hours
 
-    # ---- First-collection baseline hint ----
+
+def _brief_baseline_html(data: Dict[str, Any], bi: Callable[[str, str], str]) -> Tuple[str, set]:
+    """First-collection baseline hint and the set of baseline platform slugs."""
     baseline = data.get("baseline") or {}
     base_slugs = set(baseline.get("platforms") or [])
     baseline_html = ""
@@ -5028,7 +5025,12 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
             + bi(_esc(hint_zh), _esc(hint_en))
             + "</div>\n"
         )
+    return baseline_html, base_slugs
 
+
+def _brief_date_nav_html(data: Dict[str, Any], dates: Optional[List[str]], archive_mode: bool,
+                         bi: Callable[[str, str], str]) -> str:
+    """Previous / next / archive links for the date navigator."""
     current_date = data.get("date")
     date_nav_html = ""
     if dates:
@@ -5057,7 +5059,12 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         if archive_mode:
             date_parts.append('<span class="archive-tag">' + bi("归档页", "Archive page") + "</span>")
         date_nav_html = f'<nav class="dates" aria-label="Date navigation / 日期导航">{"".join(date_parts)}</nav>\n'
+    return date_nav_html
 
+
+def _brief_toolbar_html(data: Dict[str, Any], s: Dict[str, Any], lang: str,
+                        bi: Callable[[str, str], str]) -> Tuple[str, str]:
+    """Meta description and the search / platform / tag / notes toolbar."""
     description = (
         f"{data.get('date', '')} 热点简报：收录 {s['platforms_included']}/{s['platforms_total']} 个平台、"
         f"{s['items_total']} 条；跨平台热议 {s['cross_platform_topics']} 组，新上榜 {s['new_items']}、"
@@ -5094,7 +5101,11 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         f'<span class="tagbar-label">{bi("标签筛选", "Tags")}</span>{tag_buttons}</div>\n'
         f'<p class="empty" id="filter-empty" hidden>{bi("当前筛选条件下没有匹配的条目。", "No items match the current filters.")}</p>\n'
     )
+    return description, toolbar_html
 
+
+def _brief_stats_html(s: Dict[str, Any], bi: Callable[[str, str], str]) -> str:
+    """Stat cards linking to the page sections."""
     stats = [
         (bi("跨平台热议", "Cross-platform"), s["cross_platform_topics"], "#topics"),
         (bi("新上榜", "New"), s["new_items"], "#changes"),
@@ -5109,7 +5120,12 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         f'<div class="lbl">{lbl}</div></a>'
         for lbl, num, href in stats
     )
+    return stat_html
 
+
+def _brief_topics_html(data: Dict[str, Any], top: int, lang: str,
+                       bi: Callable[[str, str], str]) -> Tuple[str, int]:
+    """Cross-platform topic cards and how many are shown (``top`` caps the list)."""
     # 1. cross-platform topics
     cross = data["cross_platform"][:top] if top else data["cross_platform"]
     if cross:
@@ -5144,7 +5160,12 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
     else:
         cross_html = '<p class="empty">' + bi("当日快照未发现同一话题出现在 ≥2 个平台。",
                                                "No topic appears on 2+ platforms in today's snapshots.") + "</p>"
+    return cross_html, len(cross)
 
+
+def _brief_changes_html(data: Dict[str, Any], lang: str, bi: Callable[[str, str], str],
+                        base_slugs: set) -> str:
+    """Per-platform collapsible new / dropped / moved cards."""
     # 2. changes
     change_parts = []
     for r in data["changes"]:
@@ -5218,7 +5239,12 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         changes_html = ('<p class="empty">' + bi(
             "各平台与上一份快照相比无变化，或仅有 1 份快照（暂无对比基线）。",
             "No changes vs. previous snapshots, or only one snapshot exists (no baseline yet).") + "</p>")
+    return changes_html
 
+
+def _brief_trend_html(data: Dict[str, Any], top: int, lang: str,
+                      bi: Callable[[str, str], str]) -> Dict[str, Any]:
+    """Diffusion, persistence and heat-growth sections plus their counts."""
     # 3. trend: diffusion / persistent / rising
     diffusion = data["trend"]["diffusion"][:top] if top else data["trend"]["diffusion"]
     if diffusion:
@@ -5329,7 +5355,16 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         )
     else:
         rising_html = '<p class="empty">' + bi("暂无上升条目。", "No rising entries yet.") + "</p>"
+    return {
+        "diffusion_html": diffusion_html, "diffusion_count": len(diffusion),
+        "persistent_html": persistent_html, "persistent_count": len(persistent_rows),
+        "rising_html": rising_html, "rising_count": len(rising_rows),
+    }
 
+
+def _brief_platforms_html(data: Dict[str, Any], top: int, lang: str,
+                          bi: Callable[[str, str], str]) -> str:
+    """Per-platform top-list cards (with rank sparklines and watch badges)."""
     # 4. per-platform top lists
     watch_keywords = list(data.get("watch") or [])
     plat_cards = []
@@ -5355,7 +5390,11 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
             f'<ol class="ranked">{"".join(lis)}</ol></div>'
         )
     platforms_html = f'<div class="grid">{"".join(plat_cards)}</div>' if plat_cards else '<p class="empty">' + bi("当日无平台快照。", "No platform snapshots for this date.") + "</p>"
+    return platforms_html
 
+
+def _brief_notes_html(data: Dict[str, Any], lang: str, bi: Callable[[str, str], str]) -> str:
+    """Data-notes paragraphs at the bottom of the page."""
     # 5. notes
     notes = []
     if data["missing"]:
@@ -5385,6 +5424,48 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
     notes.append('<p class="note">' + bi(
         "快捷键：<kbd>/</kbd> 聚焦搜索，<kbd>←</kbd> / <kbd>→</kbd> 切换上一期 / 下一期，<kbd>Esc</kbd> 清除搜索；「新上榜与排名变化」中条目较多的平台默认折叠，点击平台名展开。",
         "Shortcuts: <kbd>/</kbd> focus search, <kbd>←</kbd> / <kbd>→</kbd> previous / next date, <kbd>Esc</kbd> clear search; platforms with many changed entries start collapsed — click the platform name to expand.") + "</p>")
+    return "".join(notes)
+
+
+def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
+                      dates: Optional[List[str]] = None, archive_mode: bool = False,
+                      stale_after_hours: int = 12,
+                      lang: Optional[str] = None,
+                      now: Optional[datetime] = None) -> str:
+    """Render the daily brief as a self-contained, regenerable HTML page.
+
+    ``stale_after_hours`` controls the "data may be outdated" banner: the
+    server-side check compares the newest snapshot time with ``now`` (defaults
+    to the current time), and the same threshold is embedded into the inline
+    script so a page that stops being regenerated flags itself as stale too.
+    The page is assembled from the ``_brief_*_html`` section helpers above.
+    """
+    s = data["summary"]
+    top = data.get("top") or 0
+    lang = _lang_full(lang)
+    bi = _brief_bi(lang)
+
+    lang_toggle = (
+        f'<button type="button" id="lang-toggle" class="lang-toggle" aria-pressed="{"true" if lang == "en" else "false"}" '
+        f'title="切换语言 / Switch language">{_esc("中文" if lang == "en" else "EN")}</button>'
+    )
+
+    refresh_tag = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh and refresh > 0 else ""
+    data_at_raw = str(data.get("data_at") or "")
+    stale_html, stale_hours = _brief_stale_html(
+        data, lang, bi, archive_mode=archive_mode, stale_after_hours=stale_after_hours, now=now)
+    baseline_html, base_slugs = _brief_baseline_html(data, bi)
+    date_nav_html = _brief_date_nav_html(data, dates, archive_mode, bi)
+    description, toolbar_html = _brief_toolbar_html(data, s, lang, bi)
+    stat_html = _brief_stats_html(s, bi)
+    cross_html, cross_shown = _brief_topics_html(data, top, lang, bi)
+    changes_html = _brief_changes_html(data, lang, bi, base_slugs)
+    trend = _brief_trend_html(data, top, lang, bi)
+    diffusion_html = trend["diffusion_html"]
+    persistent_html = trend["persistent_html"]
+    rising_html = trend["rising_html"]
+    platforms_html = _brief_platforms_html(data, top, lang, bi)
+    notes_html = _brief_notes_html(data, lang, bi)
 
     refresh_note = (f" · 页面每 {int(refresh)} 秒自动刷新（保持筛选与滚动位置）"
                     if refresh and refresh > 0 else "")
@@ -5419,11 +5500,11 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         f'<meta property="og:description" content="{_esc(description)}">\n'
         '<meta property="og:type" content="website">\n'
     )
-    cross_badge = _count_badge(len(cross), len(data["cross_platform"]), "组", lang)
+    cross_badge = _count_badge(cross_shown, len(data["cross_platform"]), "组", lang)
     change_total = s["new_items"] + s["dropped_items"] + s["moved_items"]
-    diffusion_badge = _count_badge(len(diffusion), int(s.get("diffusion_topics", len(data["trend"]["diffusion"]))), "组", lang)
-    persistent_badge = _count_badge(len(persistent_rows), int(s.get("persistent_items", len(persistent_rows))), "条", lang)
-    rising_badge = _count_badge(len(rising_rows), int(s.get("rising_items", len(rising_rows))), "条", lang)
+    diffusion_badge = _count_badge(trend["diffusion_count"], int(s.get("diffusion_topics", len(data["trend"]["diffusion"]))), "组", lang)
+    persistent_badge = _count_badge(trend["persistent_count"], int(s.get("persistent_items", trend["persistent_count"])), "条", lang)
+    rising_badge = _count_badge(trend["rising_count"], int(s.get("rising_items", trend["rising_count"])), "条", lang)
 
     header_meta_zh = _esc(f"日期 {data['date']}{data_at_html} · 生成于 {gen_short} · 收录 {s['platforms_included']}/{s['platforms_total']} 个平台 · 共 {s['items_total']} 条")
     header_meta_en = _esc(f"Date {data['date']}{data_at_html_en} · Generated {gen_short} · {s['platforms_included']}/{s['platforms_total']} platforms · {s['items_total']} items")
@@ -5465,11 +5546,12 @@ def render_brief_html(data: Dict[str, Any], refresh: int = 0, *,
         f'<h3 class="sub">{bi("热度增速", "Heat growth")} {rising_badge}</h3>{rising_html}\n'
         "</section>\n"
         f'<section id="platforms"><h2>{bi(f"各平台 Top {_esc(top)}", f"Top {_esc(top)} per platform")}</h2>{platforms_html}</section>\n'
-        f'<section id="notes"><h2>{bi("数据说明", "Data notes")}</h2>{"".join(notes)}</section>\n'
+        f'<section id="notes"><h2>{bi("数据说明", "Data notes")}</h2>{notes_html}</section>\n'
         f"<footer>{footer_html}</footer>\n"
         f'</div>\n<script type="application/json" id="watch-data">{watch_island_json}</script>\n'
         f"<script>{script}</script>\n</body>\n</html>\n"
     )
+
 
 
 _ARCHIVE_MANIFEST = "manifest.json"
@@ -7580,7 +7662,8 @@ def render_notify_md(result: Dict[str, Any]) -> str:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="social-hot",
-        description="Fetch public hot lists / trending topics across 20 social platforms.",
+        description=("Fetch public hot lists / trending topics across 20 social platforms plus "
+                     "custom RSS/Atom feeds, and push briefs to webhook channels."),
     )
     proxy_help = (
         "Proxy URL (applies to all), 'auto' (detect the system proxy for overseas "

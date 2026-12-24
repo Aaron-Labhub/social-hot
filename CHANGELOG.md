@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.1 (2026-12-24)
+
+- Refactored `render_brief_html` (515 lines) into 11 cohesive `_brief_*_html` helpers (bilingual spans, stale banner, baseline hint, date navigator, toolbar, stat cards, cross-platform topics, change cards, trend tables, platform cards, data notes); `render_brief_html` is now a 124-line orchestrator. The rendered HTML is byte-identical to 0.15.0 (checked across 14 datasets: zh/en, `--top` 0/1/5, refresh, stale banner, archive mode, date navigation, baseline-only, minimal)
+- Refreshed the stale module docstring in `scripts/hot.py` (still described a "12-platform" fetcher) to list all 21 sources and 21 webhook channels; the CLI `--help` description now mentions custom RSS/Atom feeds and webhook push
+- Added `DocConsistencyTests` (version badge / CHANGELOG sync, module docstring & CLI help freshness, README/SKILL platform and channel coverage): offline tests grow to 160 and pass on Python 3.9 and 3.13
+
 ## 0.15.0 (2026-12-24)
 
 - **More webhook channels — 21 in total, with overseas IM & team chat**: added **WhatsApp** (Cloud API), **LINE** (Messaging API push), **Viber** (REST Bot), **Signal** (signal-cli-rest-api bridge), **Matrix / Element** (Client-Server API), **Microsoft Teams** (Workflows incoming webhook → Adaptive Card; legacy `webhook.office.com` → MessageCard), **Google Chat** (card with HTML text), **Cisco Webex** (markdown), **Mattermost**, **Rocket.Chat**, **Pushover** (form-encoded) and **Gotify** — alongside WeCom, Feishu/Lark, DingTalk, Bark, Slack, Discord, Telegram, ntfy and generic JSON

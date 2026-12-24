@@ -3178,5 +3178,48 @@ class NotifyTests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertIn("webhook file not found", err.getvalue())
 
 
+
+class DocConsistencyTests(unittest.TestCase):
+    """Keep README / SKILL / CHANGELOG / module docstring / CLI help in sync with the code."""
+
+    def _read(self, name):
+        with open(os.path.join(ROOT, name), "r", encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_version_badges_and_changelog(self):
+        readme = self._read("README.md")
+        self.assertIn(f"version-{hot.__version__}-blue", readme)
+        self.assertIn(f"## {hot.__version__} ", self._read("CHANGELOG.md"))
+
+    def test_module_docstring_and_cli_help_are_current(self):
+        doc = hot.__doc__ or ""
+        self.assertNotIn("12-platform", doc)
+        self.assertIn("21", doc)
+        for needle in ("rss", "whatsapp", "matrix", "teams", "notify", "wecom"):
+            self.assertIn(needle, doc)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit):
+                hot.main(["--help"])
+        help_text = buf.getvalue()
+        self.assertIn("RSS/Atom", help_text)
+        self.assertIn("webhook", help_text)
+        self.assertIn("notify", help_text)
+        self.assertIn("20 social platforms", help_text)
+
+    def test_readme_and_skill_list_every_platform_and_channel(self):
+        readme = self._read("README.md")
+        skill = self._read("SKILL.md")
+        for _slug, name, _kind, _note in hot.PLATFORMS:
+            self.assertIn(name, readme, f"README missing platform {name}")
+        self.assertIn(f"{len(hot.PLATFORMS)} 个来源", readme)
+        for slug in hot.PLATFORM_ORDER:
+            self.assertIn(f"| `{slug}` |", skill, f"SKILL platform table missing {slug}")
+        self.assertEqual(len(hot.WEBHOOK_CHANNELS), 21)
+        self.assertIn(f"{len(hot.WEBHOOK_CHANNELS)} 种通道", readme)
+        self.assertIn(f"共 {len(hot.WEBHOOK_CHANNELS)} 种", skill)
+        for channel in hot.WEBHOOK_CHANNELS:
+            self.assertIn(f"`{channel['kind']}`", skill, f"SKILL channel list missing {channel['kind']}")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
