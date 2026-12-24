@@ -17,6 +17,7 @@ Usage
   python3 -IB scripts/hot.py trend --dir snapshots
   python3 -IB scripts/hot.py brief --dir snapshots --top 5
   python3 -IB scripts/hot.py brief --dir snapshots --format html --output-dir web --refresh 300
+  python3 -IB scripts/hot.py notify --dir snapshots --watch AI --dry-run
   python3 -IB scripts/hot.py schedule install --snap-dir snapshots --brief-dir web
 """
 
@@ -26,6 +27,7 @@ import argparse
 import base64
 import concurrent.futures
 import gzip
+import hashlib
 import html as html_lib
 import json
 import os
@@ -50,7 +52,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -6158,7 +6160,9 @@ def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_pa
                         limit: int = 10, keep: int = 90, top: int = 5, refresh: int = 300,
                         python: Optional[str] = None, script: Optional[str] = None,
                         proxy: str = "", watch: str = "", watch_packs: Any = None,
-                        lang: str = "zh", rss_file: str = "") -> Dict[str, Any]:
+                        lang: str = "zh", rss_file: str = "", notify: bool = False,
+                        notify_file: str = "", notify_state: str = "",
+                        notify_mode: str = "incremental") -> Dict[str, Any]:
     """Describe the recurring jobs: fetch + regenerate HTML page, plus a daily brief refresh."""
     skill = os.path.abspath(os.path.expanduser(skill_dir))
     snap = os.path.abspath(os.path.expanduser(snap_dir))
@@ -6184,11 +6188,27 @@ def build_schedule_spec(*, skill_dir: str, snap_dir: str, brief_dir: str, log_pa
         brief_cmd += ["--watch", ",".join(watch_keywords)]
     if str(lang or "zh").strip().lower().startswith("en"):
         brief_cmd += ["--lang", "en"]
+    notify_cmd: Optional[List[str]] = None
+    notify_state_path = ""
+    if notify:
+        notify_state_path = (os.path.abspath(os.path.expanduser(notify_state)) if notify_state
+                             else os.path.join(brief_out, ".notify-state.json"))
+        notify_cmd = [py, "-IB", entry, "notify", "--dir", snap, "--top", str(top),
+                      "--state", notify_state_path, "--mode", notify_mode or "incremental"]
+        if watch_keywords:
+            notify_cmd += ["--watch", ",".join(watch_keywords)]
+        if notify_file:
+            notify_cmd += ["--webhook-file", os.path.abspath(os.path.expanduser(notify_file))]
+        if proxy:
+            notify_cmd += ["--proxy", proxy]
+        if str(lang or "zh").strip().lower().startswith("en"):
+            notify_cmd += ["--lang", "en"]
     return {
         "skill_dir": skill, "snap_dir": snap, "brief_dir": brief_out, "log": log,
         "python": py, "fetch_times": fetch_times, "brief_time": brief_at,
         "limit": limit, "keep": keep, "top": top, "refresh": refresh, "proxy": proxy,
-        "fetch_cmd": fetch_cmd, "brief_cmd": brief_cmd,
+        "fetch_cmd": fetch_cmd, "brief_cmd": brief_cmd, "notify_cmd": notify_cmd,
+        "notify_state": notify_state_path or None,
         "page": os.path.join(brief_out, "index.html"),
     }
 
@@ -6202,7 +6222,10 @@ def _brief_shell(spec: Dict[str, Any]) -> str:
 
 
 def _collect_shell(spec: Dict[str, Any]) -> str:
-    return _fetch_shell(spec) + " && " + _cmd_str(spec["brief_cmd"])
+    cmd = _fetch_shell(spec) + " && " + _cmd_str(spec["brief_cmd"])
+    if spec.get("notify_cmd"):
+        cmd += " && " + _cmd_str(spec["notify_cmd"])
+    return cmd
 
 
 def cron_block(spec: Dict[str, Any]) -> str:
@@ -6401,7 +6424,8 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
                  keep: int = 90, top: int = 5, refresh: int = 300, backend: str = "auto",
                  python: str = "", dry_run: bool = False, proxy: str = "",
                  watch: str = "", watch_packs: Any = None, lang: str = "zh",
-                 rss_file: str = "") -> Tuple[int, str]:
+                 rss_file: str = "", notify: bool = False, notify_file: str = "",
+                 notify_mode: str = "incremental") -> Tuple[int, str]:
     chosen = resolve_backend(backend)
     try:
         if action == "status":
@@ -6431,6 +6455,18 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
             return 0, f"cron schedule {'removed' if removed else 'not installed'}\n"
 
         skill_abs = os.path.abspath(os.path.expanduser(skill_dir))
+        if notify:
+            if notify_file:
+                nf = os.path.abspath(os.path.expanduser(notify_file))
+                if not os.path.isfile(nf):
+                    return 2, f"schedule install failed: webhook file not found: {nf}\n"
+            else:
+                candidates = [os.path.join(skill_abs, "notify-webhooks.txt")] + [
+                    os.path.abspath(os.path.expanduser(p)) for p in _NOTIFY_DEFAULT_FILES[1:]]
+                if not any(os.path.isfile(p) for p in candidates):
+                    return 2, ("schedule install --notify needs a webhook list: pass "
+                               "--notify-webhook-file FILE or create "
+                               "~/.config/social-hot/notify-webhooks.txt\n")
         script_arg = None
         if not os.path.exists(os.path.join(skill_abs, "scripts", "hot.py")):
             script_arg = os.path.abspath(__file__)
@@ -6439,7 +6475,8 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
                                    limit=limit, keep=keep, top=top, refresh=refresh,
                                    python=python or None, script=script_arg, proxy=proxy,
                                    watch=watch, watch_packs=watch_packs, lang=lang,
-                                   rss_file=rss_file)
+                                   rss_file=rss_file, notify=notify, notify_file=notify_file,
+                                   notify_mode=notify_mode)
         if chosen == "launchd":
             res = install_launchd(spec, dry_run=dry_run)
             lines = ["backend: launchd" + (" (dry-run)" if dry_run else "")]
@@ -6449,15 +6486,773 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
             else:
                 for path in res["plists"].values():
                     lines.append(f"- loaded {path}")
-            lines += ["", f"collect: {_collect_shell(spec)}", f"brief: {_brief_shell(spec)}",
-                      f"log: {spec['log']}", f"page: {spec['page']}"]
+            lines += ["", f"collect: {_collect_shell(spec)}", f"brief: {_brief_shell(spec)}"]
+            if spec.get("notify_cmd"):
+                lines.append(f"notify: {_cmd_str(spec['notify_cmd'])}")
+            lines += [f"log: {spec['log']}", f"page: {spec['page']}"]
             return 0, "\n".join(lines) + "\n"
         res = install_cron(spec, dry_run=dry_run)
-        lines = ["backend: cron" + (" (dry-run)" if dry_run else ""), res["block"],
-                 f"log: {spec['log']}", f"page: {spec['page']}"]
+        lines = ["backend: cron" + (" (dry-run)" if dry_run else ""), res["block"]]
+        if spec.get("notify_cmd"):
+            lines.append(f"notify: {_cmd_str(spec['notify_cmd'])}")
+        lines += [f"log: {spec['log']}", f"page: {spec['page']}"]
         return 0, "\n".join(lines) + "\n"
     except (ValueError, RuntimeError, OSError) as exc:
         return 2, f"schedule {action} failed: {exc}\n"
+
+
+# --------------------------------------------------------------------------- #
+# Webhook notifications (notify)
+# --------------------------------------------------------------------------- #
+
+WEBHOOK_KINDS = ("wecom", "feishu", "dingtalk", "slack", "discord", "telegram", "ntfy", "bark", "json")
+WEBHOOK_KIND_LABELS = {
+    "wecom": "WeCom group bot (企业微信群机器人)",
+    "feishu": "Feishu / Lark group bot (飞书群机器人)",
+    "dingtalk": "DingTalk group bot (钉钉群机器人)",
+    "slack": "Slack incoming webhook",
+    "discord": "Discord webhook",
+    "telegram": "Telegram bot",
+    "ntfy": "ntfy topic",
+    "bark": "Bark (iOS)",
+    "json": "Generic JSON webhook",
+}
+_NOTIFY_DEFAULT_FILES = (
+    os.path.join(".", "notify-webhooks.txt"),
+    os.path.join(os.path.expanduser("~"), ".config", "social-hot", "notify-webhooks.txt"),
+)
+# Which proxy scope a channel follows under --proxy rules ("cn" / "intl" / all).
+_NOTIFY_PROXY_SCOPE = {
+    "wecom": "cn", "feishu": "cn", "dingtalk": "cn", "bark": "cn",
+    "slack": "intl", "discord": "intl", "telegram": "intl", "ntfy": "intl",
+}
+# Conservative payload budgets per channel: (limit, "bytes" | "chars").
+_NOTIFY_LIMITS = {
+    "wecom": (3800, "bytes"),
+    "dingtalk": (16000, "chars"),
+    "feishu": (3800, "chars"),
+    "slack": (3800, "chars"),
+    "discord": (1900, "chars"),
+    "telegram": (3800, "chars"),
+    "ntfy": (3500, "bytes"),
+    "bark": (900, "chars"),
+    "json": (20000, "chars"),
+}
+_NOTIFY_STATE_MAX_KEYS = 5000
+_NOTIFY_DIALECT = {
+    "wecom": "md", "dingtalk": "md", "discord": "md", "json": "md",
+    "slack": "slack", "telegram": "telegram", "feishu": "post",
+    "ntfy": "plain", "bark": "plain",
+}
+
+
+def _mask_url(url: str) -> str:
+    """Hide webhook path/token so secrets never reach logs or terminal output."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+        host = parts.hostname or "?"
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        return f"{parts.scheme}://{host}/***"
+    except ValueError:
+        return "***"
+
+
+def detect_webhook_kind(url: str) -> str:
+    """Guess the webhook provider from the URL host; unknown hosts use generic JSON."""
+    try:
+        host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host == "qyapi.weixin.qq.com":
+        return "wecom"
+    if host in ("open.feishu.cn", "open.larksuite.com"):
+        return "feishu"
+    if host == "oapi.dingtalk.com":
+        return "dingtalk"
+    if host == "hooks.slack.com" or host.endswith(".slack.com"):
+        return "slack"
+    if host in ("discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"):
+        return "discord"
+    if host == "api.telegram.org":
+        return "telegram"
+    if host == "ntfy.sh" or host.endswith(".ntfy.sh"):
+        return "ntfy"
+    if host in ("api.day.app", "day.app"):
+        return "bark"
+    return "json"
+
+
+def _parse_webhook_entry(line: Any) -> Optional[Tuple[str, str]]:
+    """Parse one webhook spec: ``URL`` or ``kind | URL``. Returns (kind, url) or None."""
+    text = str(line or "").strip()
+    if not text or text.startswith("#"):
+        return None
+    kind = ""
+    if "|" in text:
+        left, right = text.split("|", 1)
+        kind = left.strip().lower()
+        url = right.strip()
+    else:
+        url = text
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError("webhook must be an http(s) URL")
+    if kind and kind not in WEBHOOK_KINDS:
+        raise ValueError(f"unknown webhook kind '{kind}' (choose from: {', '.join(WEBHOOK_KINDS)})")
+    kind = kind or detect_webhook_kind(url)
+    if kind == "telegram" and "chat_id=" not in urllib.parse.urlsplit(url).query:
+        raise ValueError("telegram webhook URL must include chat_id=<id> in the query string")
+    return kind, url
+
+
+def _parse_webhook_lines(text: Any, raise_errors: bool = True) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    for line in str(text or "").splitlines():
+        try:
+            entry = _parse_webhook_entry(line)
+        except ValueError:
+            if raise_errors:
+                raise
+            continue
+        if entry:
+            out.append(entry)
+    return out
+
+
+def resolve_webhooks(webhooks: Any = None, file_path: Optional[str] = None,
+                     raise_errors: bool = True) -> List[Dict[str, str]]:
+    """Resolve webhook targets: CLI specs -> file -> env -> default files.
+
+    Each target is ``{"kind", "url", "target"}`` where ``target`` is the masked URL
+    that is safe to print or log.
+    """
+    entries: List[Tuple[str, str]] = []
+    specs = [str(x).strip() for x in (webhooks or []) if str(x).strip()]
+    for raw in specs:
+        try:
+            entry = _parse_webhook_entry(raw)
+        except ValueError:
+            if raise_errors:
+                raise
+            entry = None
+        if entry:
+            entries.append(entry)
+    file_path = str(file_path or "").strip()
+    if file_path:
+        path = os.path.abspath(os.path.expanduser(file_path))
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                entries.extend(_parse_webhook_lines(fh.read(), raise_errors=raise_errors))
+        except OSError as exc:
+            if raise_errors:
+                raise ValueError(f"webhook file not found: {path}") from exc
+    elif not specs:
+        env_raw = (os.environ.get("SOCIAL_HOT_WEBHOOKS") or "").strip()
+        if env_raw:
+            entries.extend(_parse_webhook_lines(env_raw.replace(",", "\n"), raise_errors=raise_errors))
+        else:
+            for candidate in _NOTIFY_DEFAULT_FILES:
+                path = os.path.abspath(os.path.expanduser(candidate))
+                if os.path.isfile(path):
+                    try:
+                        with open(path, "r", encoding="utf-8") as fh:
+                            entries.extend(_parse_webhook_lines(fh.read(), raise_errors=raise_errors))
+                    except OSError:
+                        pass
+                    break
+    out: List[Dict[str, str]] = []
+    seen = set()
+    for kind, url in entries:
+        if (kind, url) in seen:
+            continue
+        seen.add((kind, url))
+        out.append({"kind": kind, "url": url, "target": _mask_url(url)})
+    return out
+
+
+def _notify_proxy(kind: str) -> Optional[str]:
+    """Proxy for a webhook channel: its group rule (cn/intl), else the 'all' rule."""
+    if not _PROXY_RULES:
+        return None
+    scope = _NOTIFY_PROXY_SCOPE.get(kind)
+    if scope and scope in _PROXY_RULES:
+        return _PROXY_RULES[scope]
+    return _PROXY_RULES.get("all")
+
+
+def _post_webhook(url: str, payload: Optional[Dict[str, Any]] = None, *,
+                  headers: Optional[Dict[str, str]] = None, raw_body: Optional[bytes] = None,
+                  proxy: Optional[str] = None, timeout: float = 10.0) -> Tuple[int, str]:
+    """POST one webhook request. Returns (http_status, response_text); never logs the URL."""
+    hdrs = {"User-Agent": UA}
+    if headers:
+        hdrs.update({k: v for k, v in headers.items() if v is not None})
+    data = raw_body
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json; charset=utf-8")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+    ctx = ssl.create_default_context()
+    if proxy:
+        handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    else:
+        handler = urllib.request.ProxyHandler({})
+    opener = urllib.request.build_opener(handler, urllib.request.HTTPSHandler(context=ctx))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return int(resp.status), resp.read(4096).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read(2048).decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        return int(exc.code), body
+
+
+def _webhook_outcome(kind: str, status: int, text: str) -> Tuple[bool, Optional[str]]:
+    """Interpret a webhook HTTP response. Returns (ok, error_text_without_secrets)."""
+    raw = (text or "").strip()
+    body: Any = None
+    if raw:
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+    if not (200 <= status < 300):
+        detail = ""
+        if isinstance(body, dict):
+            detail = str(body.get("errmsg") or body.get("msg") or body.get("description")
+                         or body.get("message") or "")
+        elif raw:
+            detail = raw
+        detail = re.sub(r"https?://\S+", "[url]", detail).replace("\n", " ")[:120]
+        return False, f"http_{status}" + (f": {detail}" if detail else "")
+    if isinstance(body, dict):
+        if kind in ("wecom", "dingtalk"):
+            code = body.get("errcode")
+            if code not in (None, 0):
+                return False, f"errcode {code}: {str(body.get('errmsg') or '')[:120]}"
+        elif kind == "feishu":
+            code = body.get("code", body.get("StatusCode"))
+            if code not in (None, 0):
+                return False, f"code {code}: {str(body.get('msg') or body.get('StatusMessage') or '')[:120]}"
+        elif kind == "telegram" and body.get("ok") is False:
+            return False, f"telegram error: {str(body.get('description') or '')[:120]}"
+        elif kind == "bark":
+            code = body.get("code")
+            if code not in (None, 200):
+                return False, f"code {code}: {str(body.get('message') or '')[:120]}"
+    return True, None
+
+
+def _notify_clip(text: Any, max_chars: int = 80) -> str:
+    """Keep notification lines phone-friendly: clip overly long titles / notes."""
+    s = re.sub(r"\s+", " ", str(text or "").strip())
+    return s if len(s) <= max_chars else s[:max_chars - 1].rstrip() + "…"
+
+
+def _slack_escape(text: Any) -> str:
+    return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _tg_escape(text: Any) -> str:
+    return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _md_link(title: Any, url: Any) -> str:
+    """Markdown link that cannot be broken by brackets or parentheses in titles/URLs."""
+    text = str(title or "").replace("[", "［").replace("]", "］")
+    url = str(url or "").strip()
+    if url and re.match(r"^https?://[^\s()<>]+$", url):
+        return f"[{text}]({url})"
+    return text + (f" {url}" if url else "")
+
+
+def _slack_link(title: Any, url: Any) -> str:
+    text = _slack_escape(title).replace("|", "｜")
+    url = str(url or "").strip()
+    if url and re.match(r"^https?://[^\s<>|]+$", url):
+        return f"<{url}|{text}>"
+    return text + (f" {url}" if url else "")
+
+
+def _tg_link(title: Any, url: Any) -> str:
+    text = _tg_escape(title)
+    url = str(url or "").strip()
+    if url and re.match(r"^https?://[^\s\"'<>]+$", url):
+        href = _tg_escape(url).replace('"', "&quot;")
+        return f'<a href="{href}">{text}</a>'
+    return text + (f" {_tg_escape(url)}" if url else "")
+
+
+def _render_notify_blocks(msg: Dict[str, Any], sections: List[Dict[str, Any]], dialect: str,
+                          dropped: int = 0) -> str:
+    """Render notification blocks in one channel dialect: md / slack / telegram / plain."""
+    en = msg.get("lang") == "en"
+    title = msg.get("title") or ""
+    meta = msg.get("meta") or ""
+    out: List[str] = []
+    if dialect == "md":
+        out.append(f"## {title}")
+        if meta:
+            out.append(f"> {meta}")
+        for sec in sections:
+            if not sec["items"]:
+                continue
+            out.append("")
+            out.append(f"### {sec['name']}")
+            for it in sec["items"]:
+                t = _md_link(it["title"], it.get("url")) if it.get("url") else it["title"]
+                line = f"- **{it['label']}** {t}" if it.get("label") else f"- {t}"
+                if it.get("note"):
+                    line += f" ({it['note']})" if en else f"（{it['note']}）"
+                out.append(line)
+    elif dialect == "slack":
+        out.append(f"*{title}*")
+        if meta:
+            out.append(f"_{_slack_escape(meta)}_")
+        for sec in sections:
+            if not sec["items"]:
+                continue
+            out.append("")
+            out.append(f"*{_slack_escape(sec['name'])}*")
+            for it in sec["items"]:
+                t = _slack_link(it["title"], it.get("url")) if it.get("url") else _slack_escape(it["title"])
+                line = f"• *{_slack_escape(it['label'])}* {t}" if it.get("label") else f"• {t}"
+                if it.get("note"):
+                    line += f" ({_slack_escape(it['note'])})"
+                out.append(line)
+    elif dialect == "telegram":
+        out.append(f"<b>{_tg_escape(title)}</b>")
+        if meta:
+            out.append(f"<i>{_tg_escape(meta)}</i>")
+        for sec in sections:
+            if not sec["items"]:
+                continue
+            out.append("")
+            out.append(f"<b>{_tg_escape(sec['name'])}</b>")
+            for it in sec["items"]:
+                t = _tg_link(it["title"], it.get("url")) if it.get("url") else _tg_escape(it["title"])
+                line = f"• <b>{_tg_escape(it['label'])}</b> {t}" if it.get("label") else f"• {t}"
+                if it.get("note"):
+                    line += f" ({_tg_escape(it['note'])})"
+                out.append(line)
+    else:  # plain text (ntfy, Bark) / post (Feishu: links are attached as rich-text nodes)
+        out.append(title)
+        if meta:
+            out.append(meta)
+        for sec in sections:
+            if not sec["items"]:
+                continue
+            out.append("")
+            out.append(f"【{sec['name']}】")
+            for it in sec["items"]:
+                line = f"- {it['label']} {it['title']}" if it.get("label") else f"- {it['title']}"
+                if it.get("note"):
+                    line += f" ({it['note']})" if en else f"（{it['note']}）"
+                url = str(it.get("url") or "")
+                # Plain-text channels keep short links; very long URLs (WeChat, Zhihu…) only add noise.
+                if dialect == "plain" and url and len(url) <= 60:
+                    line += f" {url}"
+                out.append(line)
+    if dropped > 0:
+        out.append("")
+        out.append(f"… {dropped} more not shown — open the full brief" if en
+                   else f"… 还有 {dropped} 条未显示，详见完整简报")
+    if msg.get("footer"):
+        out.append("")
+        out.append(str(msg["footer"]))
+    return "\n".join(out).strip() + "\n"
+
+
+def _trim_notify_sections(msg: Dict[str, Any], kind: str) -> Tuple[List[Dict[str, Any]], int]:
+    """Drop items from the bottom until the channel's payload budget is met."""
+    dialect = _NOTIFY_DIALECT.get(kind, "plain")
+    limit, unit = _NOTIFY_LIMITS.get(kind, (3800, "chars"))
+    sections = [{"name": s["name"], "items": list(s["items"])} for s in msg["sections"]]
+    dropped = sum(int(s.get("hidden") or 0) for s in msg["sections"])
+
+    def size(value: str) -> int:
+        return len(value.encode("utf-8")) if unit == "bytes" else len(value)
+
+    text = _render_notify_blocks(msg, sections, dialect, dropped=dropped)
+    while size(text) > limit:
+        target = None
+        for sec in reversed(sections):
+            if sec["items"]:
+                target = sec
+                break
+        if target is None:
+            break
+        target["items"].pop()
+        dropped += 1
+        text = _render_notify_blocks(msg, sections, dialect, dropped=dropped)
+    return sections, dropped
+
+
+def render_webhook_text(msg: Dict[str, Any], kind: str) -> str:
+    """Render the notification for one channel and trim it to that channel's payload budget."""
+    dialect = _NOTIFY_DIALECT.get(kind, "plain")
+    limit, unit = _NOTIFY_LIMITS.get(kind, (3800, "chars"))
+    sections, dropped = _trim_notify_sections(msg, kind)
+    text = _render_notify_blocks(msg, sections, dialect, dropped=dropped)
+    size = len(text.encode("utf-8")) if unit == "bytes" else len(text)
+    if size > limit:  # pathological title/meta: hard clip as a last resort
+        if unit == "bytes":
+            raw = text.encode("utf-8")[:max(1, limit - 4)]
+            text = raw.decode("utf-8", errors="ignore").rstrip() + "…\n"
+        else:
+            text = text[:max(1, limit - 4)].rstrip() + "…\n"
+    return text
+
+
+def _feishu_post(msg: Dict[str, Any], sections: List[Dict[str, Any]], dropped: int) -> Dict[str, Any]:
+    """Feishu rich-text ('post') payload so long URLs render as clickable titles."""
+    en = msg.get("lang") == "en"
+    locale = "en_us" if en else "zh_cn"
+    content: List[List[Dict[str, Any]]] = []
+    if msg.get("meta"):
+        content.append([{"tag": "text", "text": msg["meta"]}])
+    for sec in sections:
+        if not sec["items"]:
+            continue
+        content.append([{"tag": "text", "text": sec["name"], "style": ["bold"]}])
+        for it in sec["items"]:
+            row: List[Dict[str, Any]] = [{"tag": "text", "text": "• "}]
+            if it.get("label"):
+                row.append({"tag": "text", "text": it["label"] + " ", "style": ["bold"]})
+            url = str(it.get("url") or "").strip()
+            if url and re.match(r"^https?://[^\s\"<>]+$", url):
+                row.append({"tag": "a", "text": it["title"] or url, "href": url})
+            else:
+                row.append({"tag": "text", "text": it["title"] or ""})
+            if it.get("note"):
+                row.append({"tag": "text", "text": f" ({it['note']})" if en else f"（{it['note']}）"})
+            content.append(row)
+    if dropped > 0:
+        content.append([{"tag": "text", "text": f"… {dropped} more not shown — open the full brief" if en
+                        else f"… 还有 {dropped} 条未显示，详见完整简报"}])
+    if msg.get("footer"):
+        content.append([{"tag": "text", "text": str(msg["footer"])}])
+    return {"msg_type": "post", "content": {"post": {locale: {
+        "title": msg.get("title") or "", "content": content}}}}
+
+
+def build_notify_message(data: Dict[str, Any], *, lang: Any = None, only: str = "all",
+                         max_items: int = 5, title: str = "", page_url: str = "",
+                         seen: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Compose the push message from brief data.
+
+    ``seen`` (dict of keys) drops already-notified items for incremental mode.
+    Returns a structured message: title / meta / sections[{name, items, hidden}] /
+    footer / keys (state keys of the items included in this message).
+    """
+    en = _lang_full(lang) == "en"
+    seen_keys = set((seen or {}).keys())
+    limit = max(0, int(max_items or 0))
+    summary = data.get("summary") or {}
+    date = str(data.get("date") or "")
+    if not title:
+        title = f"Daily Hot Brief · {date}" if en else f"每日热点简报 · {date}"
+    title = _notify_clip(title, 100) or ("Daily Hot Brief" if en else "每日热点简报")
+    meta_parts: List[str] = []
+    if data.get("data_at"):
+        meta_parts.append(("Data at " if en else "数据时间 ") + _short_time(data.get("data_at")))
+    meta_parts.append(f"{summary.get('platforms_included', 0)}/{summary.get('platforms_total', 0)} "
+                      + ("platforms" if en else "个平台"))
+    meta_parts.append(f"{summary.get('items_total', 0)} " + ("items" if en else "条"))
+    meta = " · ".join(meta_parts)
+
+    sections: List[Dict[str, Any]] = []
+    all_keys: List[str] = []
+    state_keys: List[str] = []
+
+    def add_section(name_zh: str, name_en: str, items: List[Dict[str, Any]]) -> None:
+        fresh = [it for it in items if it["key"] not in seen_keys]
+        if not fresh:
+            return
+        shown = fresh[:limit] if limit else fresh
+        for it in shown:
+            all_keys.append(it["key"])
+        for it in fresh:
+            state_keys.append(it["key"])
+        sections.append({
+            "name": name_en if en else name_zh,
+            "items": shown,
+            "hidden": len(fresh) - len(shown),
+            "total": len(items),
+        })
+
+    def pname(slug: str) -> str:
+        return platform_name(slug, "en" if en else "zh")
+
+    watch = data.get("watch") or []
+    if only in ("all", "watch") and watch:
+        hits = collect_watch_items(data.get("platforms") or [], watch)
+        items = []
+        for h in hits:
+            slug = h["platform"]
+            note = ("match: " if en else "命中 ") + ", ".join(h.get("matched") or [])
+            items.append({
+                "key": f"w|{slug}|{_item_key(h)}",
+                "label": f"{pname(slug)} #{h.get('rank')}",
+                "title": _notify_clip(h.get("title"), 80),
+                "url": h.get("url") or "",
+                "note": _notify_clip(note, 120),
+            })
+        add_section("重点关注", "Watchlist", items)
+
+    if only == "all":
+        clusters = data.get("cross_platform") or []
+        items = []
+        for c in clusters:
+            verdict = (c.get("verdict_en") if en else c.get("verdict")) or ""
+            n = c.get("platform_count") or 0
+            items.append({
+                "key": f"c|{c.get('topic')}",
+                "label": (f"{n} platforms" if en else f"{n} 个平台"),
+                "title": _notify_clip(c.get("topic"), 60),
+                "url": "",
+                "note": _notify_clip(verdict, 120),
+            })
+        add_section("跨平台共振", "Cross-platform topics", items)
+
+        new_items = []
+        for row in data.get("changes") or []:
+            if row.get("status") != "ok":
+                continue
+            slug = row["platform"]
+            for it in row.get("new") or []:
+                new_items.append({
+                    "key": f"n|{slug}|{_item_key(it)}",
+                    "label": f"{pname(slug)} #{it.get('rank')}",
+                    "title": _notify_clip(it.get("title"), 80),
+                    "url": it.get("url") or "",
+                    "note": "",
+                })
+        add_section("新上榜", "New entries", new_items)
+
+    if only in ("all", "alerts"):
+        alert_items = []
+        for a in data.get("alerts") or []:
+            warn = a.get("level") == "warn"
+            label = ("Alert" if warn else "Info") if en else ("预警" if warn else "提示")
+            text = str(a.get("text") or "")
+            digest = hashlib.sha1(f"{a.get('kind')}|{text}".encode("utf-8")).hexdigest()[:16]
+            alert_items.append({
+                "key": f"a|{digest}", "label": label, "title": _notify_clip(text, 160),
+                "url": "", "note": "",
+            })
+        add_section("数据哨兵", "Sentinel alerts", alert_items)
+
+    footer = ""
+    if page_url:
+        footer = ("Full brief: " if en else "完整简报：") + page_url
+    return {
+        "title": title, "meta": meta, "sections": sections, "footer": footer,
+        "keys": all_keys, "state_keys": state_keys, "lang": "en" if en else "zh",
+        "only": only, "date": date, "page_url": page_url or "",
+    }
+
+
+def _build_webhook_request(kind: str, url: str, msg: Dict[str, Any], text: str,
+                           sections: Optional[List[Dict[str, Any]]] = None, dropped: int = 0
+                           ) -> Tuple[str, Optional[Dict[str, Any]], Optional[Dict[str, str]], Optional[bytes]]:
+    """Return (post_url, json_payload, headers, raw_body) for one channel."""
+    title = str(msg.get("title") or "social-hot")[:120]
+    page_url = str(msg.get("page_url") or "")
+    if kind == "wecom":
+        return url, {"msgtype": "markdown", "markdown": {"content": text}}, None, None
+    if kind == "feishu":
+        if sections is None:
+            sections = msg.get("sections") or []
+        return url, _feishu_post(msg, sections, dropped), None, None
+    if kind == "dingtalk":
+        return url, {"msgtype": "markdown", "markdown": {"title": title, "text": text}}, None, None
+    if kind == "slack":
+        return url, {"text": text}, None, None
+    if kind == "discord":
+        return url, {"content": text, "allowed_mentions": {"parse": []}}, None, None
+    if kind == "telegram":
+        return url, {"text": text, "parse_mode": "HTML", "disable_web_page_preview": True}, None, None
+    if kind == "ntfy":
+        headers = {"Content-Type": "text/plain; charset=utf-8"}
+        if page_url:
+            headers["Click"] = page_url
+        return url, None, headers, text.encode("utf-8")
+    if kind == "bark":
+        payload: Dict[str, Any] = {"title": title, "body": text, "group": "social-hot"}
+        if page_url:
+            payload["url"] = page_url
+        return url, payload, None, None
+    return url, {
+        "source": "social-hot", "version": __version__, "title": title,
+        "text": text, "date": msg.get("date") or "", "generated_at": now_iso(),
+    }, None, None
+
+
+def _load_notify_state(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("seen"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "seen": {}}
+
+
+def _save_notify_state(path: str, seen: Dict[str, Any]) -> None:
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    if len(seen) > _NOTIFY_STATE_MAX_KEYS:
+        ordered = sorted(seen.items(), key=lambda kv: str(kv[1]))
+        seen = dict(ordered[-_NOTIFY_STATE_MAX_KEYS:])
+    payload = {"version": 1, "updated_at": now_iso(), "seen": seen}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def notify_deliver(data: Dict[str, Any], *, lang: Any = None, webhooks: Optional[List[Dict[str, str]]] = None,
+                   state_path: str = "", mode: str = "incremental", only: str = "all",
+                   max_items: int = 5, title: str = "", page_url: str = "",
+                   dry_run: bool = False, timeout: float = 10.0) -> Dict[str, Any]:
+    """Push the brief to webhook targets. Returns a result dict (also used by --format json).
+
+    incremental mode only includes items not present in the state file and skips sending
+    when nothing is new; state is updated only after at least one channel succeeds, so a
+    failed delivery is retried on the next run. Secrets (webhook URLs) never appear in
+    the result: targets are masked and error texts are sanitized.
+    """
+    lang_code = _lang_full(lang)
+    targets = list(webhooks or [])
+    state = _load_notify_state(state_path) if state_path else {"seen": {}}
+    msg = build_notify_message(data, lang=lang_code, only=only, max_items=max_items,
+                               title=title, page_url=page_url,
+                               seen=state.get("seen") if mode == "incremental" else None)
+    result: Dict[str, Any] = {
+        "status": "", "mode": mode, "only": only, "lang": lang_code,
+        "date": msg.get("date"), "data_at": data.get("data_at"),
+        "title": msg["title"], "keys": msg["keys"],
+        "sections": [{"name": s["name"], "shown": len(s["items"]), "hidden": s.get("hidden", 0)}
+                     for s in msg["sections"]],
+        "targets": [], "sent": 0, "failed": 0, "state": state_path or None,
+    }
+    if not msg["sections"]:
+        result["status"] = "no_changes"
+        result["message"] = ""
+        return result
+    if dry_run:
+        if targets:
+            previews = []
+            for t in targets:
+                previews.append({"kind": t["kind"], "target": t["target"],
+                                 "text": render_webhook_text(msg, t["kind"])})
+            result["previews"] = previews
+            result["message"] = previews[0]["text"]
+        else:
+            result["message"] = render_webhook_text(msg, "json")
+        result["status"] = "dry_run"
+        return result
+    if not targets:
+        raise ValueError("no webhook configured: pass --webhook URL, set SOCIAL_HOT_WEBHOOKS, "
+                         "or create ~/.config/social-hot/notify-webhooks.txt")
+    any_ok = False
+    for t in targets:
+        kind = t["kind"]
+        sections, dropped = _trim_notify_sections(msg, kind)
+        text = _render_notify_blocks(msg, sections, _NOTIFY_DIALECT.get(kind, "plain"), dropped=dropped)
+        started = time.monotonic()
+        entry: Dict[str, Any] = {"kind": kind, "target": t["target"], "ok": False,
+                                 "error": None, "error_code": None, "latency_ms": None}
+        try:
+            post_url, payload, headers, raw_body = _build_webhook_request(
+                kind, t["url"], msg, text, sections, dropped)
+            status, body = _post_webhook(post_url, payload, headers=headers, raw_body=raw_body,
+                                         proxy=_notify_proxy(kind), timeout=timeout)
+            ok, err = _webhook_outcome(kind, status, body)
+            entry["http_status"] = status
+            entry["ok"] = ok
+            if not ok:
+                entry["error"] = err
+                entry["error_code"] = (err or "error").split(":", 1)[0].strip().replace(" ", "_")
+            else:
+                any_ok = True
+        except (FetchError, urllib.error.URLError, OSError, ssl.SSLError, TimeoutError, ValueError) as exc:
+            timed_out = isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in str(exc).lower()
+            code = "timeout" if timed_out else "network_error"
+            detail = re.sub(r"https?://\S+", "[url]", str(exc)).replace("\n", " ")[:120]
+            entry["error"] = f"{code}: {type(exc).__name__}" + (f" ({detail})" if detail else "")
+            entry["error_code"] = code
+        entry["latency_ms"] = int(round((time.monotonic() - started) * 1000))
+        result["targets"].append(entry)
+    sent = sum(1 for t in result["targets"] if t["ok"])
+    result["sent"] = sent
+    result["failed"] = len(result["targets"]) - sent
+    if any_ok and state_path:
+        seen = dict(state.get("seen") or {})
+        ts = now_iso()
+        # Advance the state for every fresh item of the sections that were sent — including
+        # items hidden by --max-items / channel trimming — so old entries never drip back
+        # on later incremental runs. Only items actually shown are counted in "keys".
+        state_keys = msg.get("state_keys") or msg["keys"]
+        added = 0
+        for key in state_keys:
+            if key not in seen:
+                added += 1
+            seen[key] = ts
+        try:
+            _save_notify_state(state_path, seen)
+            result["state_updated"] = True
+            result["state_advanced"] = added
+        except OSError as exc:
+            result["state_updated"] = False
+            result["state_error"] = str(exc)
+    result["status"] = "sent" if sent == len(result["targets"]) else ("partial" if sent else "failed")
+    return result
+
+
+def render_notify_md(result: Dict[str, Any]) -> str:
+    en = _lang_full(None) == "en"
+    status = result.get("status")
+    if status == "no_changes":
+        return ("notify: nothing new since the last push (state unchanged)\n" if en
+                else "notify: 自上次推送以来没有新内容（未推送，状态不变）\n")
+    lines: List[str] = []
+    if status == "dry_run":
+        previews = result.get("previews") or []
+        head = f"notify: dry-run · {len(previews)} target(s)" if previews else "notify: dry-run"
+        lines.append(head + (" · nothing sent" if en else " · 未发送"))
+        if previews:
+            for p in previews:
+                lines += ["", f"--- [{p['kind']}] {p['target']} ---", str(p["text"]).rstrip()]
+        else:
+            lines += ["", "--- preview ---", str(result.get("message") or "").rstrip()]
+        return "\n".join(lines) + "\n"
+    sent, failed = int(result.get("sent") or 0), int(result.get("failed") or 0)
+    total = sent + failed
+    n_items = len(result.get("keys") or [])
+    if status == "sent":
+        head = (f"notify: sent {sent}/{total} target(s) · {n_items} item(s)" if en
+                else f"notify: 已推送 {sent}/{total} 个通道 · {n_items} 条内容")
+    elif status == "partial":
+        head = (f"notify: partially sent {sent}/{total} target(s) · {n_items} item(s)" if en
+                else f"notify: 部分推送成功 {sent}/{total} 个通道 · {n_items} 条内容")
+    else:
+        head = (f"notify: failed — 0/{total} target(s) delivered" if en
+                else f"notify: 推送失败 — 0/{total} 个通道送达")
+    lines.append(head)
+    for t in result.get("targets") or []:
+        mark = "ok" if t.get("ok") else "failed"
+        line = f"- [{mark}] {t['kind']} ({t['target']}) {t.get('latency_ms')}ms"
+        if t.get("error"):
+            line += f": {t['error']}"
+        lines.append(line)
+    if result.get("state") and result.get("state_updated"):
+        lines.append(("state: " if en else "状态文件：") + str(result["state"]))
+    return "\n".join(lines) + "\n"
 
 
 # --------------------------------------------------------------------------- #
@@ -6581,6 +7376,40 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_brief.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
     p_brief.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
+    p_notify = sub.add_parser("notify", help="Push the brief / watchlist hits / alerts to webhook channels "
+                                               "(WeCom, Feishu, DingTalk, Slack, Discord, Telegram, ntfy, Bark, JSON)")
+    p_notify.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
+    p_notify.add_argument("--date", default="", help="Snapshot date YYYY-MM-DD (default: latest available)")
+    p_notify.add_argument("--platform", default="all", help="Platform slug, or 'all'")
+    p_notify.add_argument("--top", type=int, default=5, help="Items per platform / list when building the brief data")
+    p_notify.add_argument("--max-items", type=int, default=5, help="Max items per section in the message (0 = all, default 5)")
+    p_notify.add_argument("--watch", default="",
+                          help="Watch keywords/rules (comma-separated): '!term' excludes, '+a+b' requires all, '/regex/' matches")
+    p_notify.add_argument("--watch-pack", action="append", default=[], metavar="NAME",
+                          help=f"Watch preset pack(s) ({', '.join(list(WATCH_PRESETS) + ['all'])}); repeatable or comma-separated")
+    p_notify.add_argument("--only", choices=["all", "watch", "alerts"], default="all",
+                          help="Which sections to push: all (default), watch hits only, or sentinel alerts only")
+    p_notify.add_argument("--mode", choices=["incremental", "digest"], default="incremental",
+                          help="incremental: only items not pushed before (default, skips when nothing is new); "
+                               "digest: full message every run")
+    p_notify.add_argument("--webhook", action="append", default=[], metavar="SPEC",
+                          help="Webhook URL or 'kind | URL' (repeatable); the kind is auto-detected from the host")
+    p_notify.add_argument("--webhook-file", default="",
+                          help="File with webhook URLs (one per line, optional 'kind | URL', # comments)")
+    p_notify.add_argument("--state", default="",
+                          help="State file for incremental mode (default <dir>/.notify-state.json)")
+    p_notify.add_argument("--no-state", action="store_true",
+                          help="Do not read or write the incremental state file (always send everything)")
+    p_notify.add_argument("--title", default="", help="Custom message title")
+    p_notify.add_argument("--page-url", default="",
+                          help="Optional http(s) link to the full brief page included in the message")
+    p_notify.add_argument("--timeout", type=float, default=10.0, help="Per-webhook request timeout seconds")
+    p_notify.add_argument("--dry-run", action="store_true",
+                          help="Render the message(s) without sending or updating the state file")
+    p_notify.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_notify.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
+    p_notify.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
+
     p_sched = sub.add_parser("schedule", help="Install/remove the built-in OS schedule "
                                               "(launchd on macOS, crontab on Linux)")
     p_sched.add_argument("action", choices=["install", "uninstall", "status"])
@@ -6611,6 +7440,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                          help="For 'install': default watch preset pack(s) embedded into scheduled brief")
     p_sched.add_argument("--rss-file", default="",
                          help="For 'install': RSS/Atom feed list embedded into scheduled fetch (resolved to an absolute path)")
+    p_sched.add_argument("--notify", action="store_true",
+                         help="For 'install': also push new watchlist hits / alerts to webhooks after each refresh")
+    p_sched.add_argument("--notify-webhook-file", default="",
+                         help="For 'install --notify': webhook list file (resolved to an absolute path)")
+    p_sched.add_argument("--notify-mode", choices=["incremental", "digest"], default="incremental",
+                         help="For 'install --notify': incremental (only new items, default) or digest (full message every run)")
     p_sched.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"],
                          help="For 'install': language of the regenerated brief page (zh default, en)")
 
@@ -6782,6 +7617,56 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
         return 0
 
+    if args.cmd == "notify":
+        target = args.platform.strip().lower()
+        if target == "all":
+            slugs = None
+        elif target in ADAPTERS:
+            slugs = [target]
+        else:
+            print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
+            return 2
+        try:
+            watch_kw = resolve_watch(args.watch, args.watch_pack)
+        except ValueError as exc:
+            print(f"notify: {exc}", file=sys.stderr)
+            return 2
+        if args.only == "watch" and not watch_kw:
+            print("notify: --only watch requires watch keywords (pass --watch or --watch-pack)", file=sys.stderr)
+            return 2
+        try:
+            data = brief_snapshots(args.dir, date=args.date or None, top=args.top,
+                                   platforms=slugs, title=args.title or None, watch=watch_kw)
+        except ValueError as exc:
+            print(f"notify: {exc}", file=sys.stderr)
+            return 2
+        try:
+            webhooks = resolve_webhooks(args.webhook, args.webhook_file or None)
+        except ValueError as exc:
+            print(f"notify: {exc}", file=sys.stderr)
+            return 2
+        page_url = str(args.page_url or "").strip()
+        if page_url and not page_url.lower().startswith(("http://", "https://")):
+            print("notify: --page-url must be an http(s) URL", file=sys.stderr)
+            return 2
+        if not args.dry_run and not webhooks:
+            print("notify: no webhook configured — pass --webhook URL, set SOCIAL_HOT_WEBHOOKS, "
+                  "or create ~/.config/social-hot/notify-webhooks.txt", file=sys.stderr)
+            return 2
+        state_path = ""
+        if not args.no_state:
+            state_path = (os.path.abspath(os.path.expanduser(args.state)) if args.state
+                          else os.path.join(os.path.abspath(os.path.expanduser(args.dir)), ".notify-state.json"))
+        result = notify_deliver(data, lang=args.lang, webhooks=webhooks, state_path=state_path,
+                                mode=args.mode, only=args.only, max_items=args.max_items,
+                                title=args.title or "", page_url=page_url,
+                                dry_run=args.dry_run, timeout=args.timeout)
+        if args.format == "json":
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            sys.stdout.write(render_notify_md(result))
+        return 0 if result["status"] in ("sent", "partial", "no_changes", "dry_run") else 2
+
     if args.cmd == "schedule":
         rc, text = run_schedule(
             args.action,
@@ -6794,6 +7679,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             watch_packs=getattr(args, "watch_pack", None) or None,
             lang=getattr(args, "lang", None) or "zh",
             rss_file=getattr(args, "rss_file", "") or "",
+            notify=bool(getattr(args, "notify", False)),
+            notify_file=getattr(args, "notify_webhook_file", "") or "",
+            notify_mode=getattr(args, "notify_mode", "incremental") or "incremental",
         )
         (sys.stdout if rc == 0 else sys.stderr).write(text)
         return rc

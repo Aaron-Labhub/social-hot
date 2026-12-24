@@ -2376,5 +2376,544 @@ class RssAndRuleTests(unittest.TestCase):
                 os.environ["SOCIAL_HOT_RSS_FEEDS"] = old_env
 
 
+class NotifyTests(_SnapshotFactoryMixin, unittest.TestCase):
+    """v0.14.0: webhook push notifications (notify) and schedule --notify."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-notify-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self._write_data()
+
+    def _it(self, rank, title, heat=None):
+        return hot.item(rank, title, f"https://example.com/{rank}", heat=heat)
+
+    def _write_data(self):
+        self.write_snapshot("bilibili", "20261223T090000000000", "2026-12-23T09:00:00+08:00", [
+            self._it(1, "旧闻一", 100), self._it(2, "旧闻二", 90), self._it(3, "旧闻三", 80)], limit=3)
+        self.write_snapshot("bilibili", "20261223T100000000000", "2026-12-23T10:00:00+08:00", [
+            self._it(1, "AI 新突破发布", 150), self._it(2, "旧闻二", 95), self._it(3, "旧闻三", 85)], limit=3)
+        self.write_snapshot("weibo", "20261223T100500000000", "2026-12-23T10:05:00+08:00", [
+            self._it(1, "AI 新突破发布", 500), self._it(2, "其他话题", 300)], limit=3)
+
+    def _data(self, watch="AI", lang="zh"):
+        prev = hot._LANG
+        hot.set_lang(lang)
+        try:
+            return hot.brief_snapshots(self.tmp, date="2026-12-23", top=3, watch=watch)
+        finally:
+            hot.set_lang(prev)
+
+    def test_detect_kind_and_parse_webhooks(self):
+        cases = {
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc": "wecom",
+            "https://open.feishu.cn/open-apis/bot/v2/hook/xyz": "feishu",
+            "https://open.larksuite.com/open-apis/bot/v2/hook/xyz": "feishu",
+            "https://oapi.dingtalk.com/robot/send?access_token=t": "dingtalk",
+            "https://hooks.slack.com/services/T/B/X": "slack",
+            "https://discord.com/api/webhooks/1/2": "discord",
+            "https://api.telegram.org/botTOKEN/sendMessage?chat_id=42": "telegram",
+            "https://ntfy.sh/my-topic": "ntfy",
+            "https://api.day.app/KEY": "bark",
+            "https://example.com/hook": "json",
+        }
+        for url, kind in cases.items():
+            self.assertEqual(hot.detect_webhook_kind(url), kind, url)
+        self.assertEqual(hot._parse_webhook_entry("ntfy | https://ntfy.example.com/topic"),
+                         ("ntfy", "https://ntfy.example.com/topic"))
+        self.assertIsNone(hot._parse_webhook_entry("# comment"))
+        self.assertIsNone(hot._parse_webhook_entry(""))
+        for bad in ("ftp://example.com/hook", "bogus | https://example.com/hook",
+                    "https://api.telegram.org/botTOKEN/sendMessage"):
+            with self.assertRaises(ValueError):
+                hot._parse_webhook_entry(bad)
+
+        old_env = os.environ.pop("SOCIAL_HOT_WEBHOOKS", None)
+        old_files = hot._NOTIFY_DEFAULT_FILES
+        hot._NOTIFY_DEFAULT_FILES = ()
+        try:
+            path = os.path.join(self.tmp, "hooks.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("# my hooks\nhttps://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRET1\n"
+                         "ntfy | https://ntfy.example.com/topic\n")
+            targets = hot.resolve_webhooks(None, path)
+            self.assertEqual([t["kind"] for t in targets], ["wecom", "ntfy"])
+            self.assertNotIn("SECRET1", json.dumps([t["target"] for t in targets]))
+            self.assertIn("qyapi.weixin.qq.com/***", targets[0]["target"])
+            # dedupe identical targets
+            self.assertEqual(len(hot.resolve_webhooks(
+                ["https://example.com/a", "https://example.com/a"], None)), 1)
+            # env fallback when no CLI/file config
+            os.environ["SOCIAL_HOT_WEBHOOKS"] = "https://hooks.slack.com/services/T/B/X,https://example.com/hook"
+            try:
+                env_targets = hot.resolve_webhooks()
+                self.assertEqual([t["kind"] for t in env_targets], ["slack", "json"])
+                # explicit CLI specs win over env
+                explicit = hot.resolve_webhooks(["https://api.day.app/KEY"])
+                self.assertEqual([t["kind"] for t in explicit], ["bark"])
+            finally:
+                os.environ.pop("SOCIAL_HOT_WEBHOOKS", None)
+            with self.assertRaises(ValueError):
+                hot.resolve_webhooks(None, os.path.join(self.tmp, "missing.txt"))
+        finally:
+            hot._NOTIFY_DEFAULT_FILES = old_files
+            if old_env is not None:
+                os.environ["SOCIAL_HOT_WEBHOOKS"] = old_env
+
+    def test_message_sections_languages_only_and_seen(self):
+        data = self._data(watch="AI")
+        msg = hot.build_notify_message(data, lang="zh", max_items=5, page_url="https://example.com/brief")
+        names = [s["name"] for s in msg["sections"]]
+        self.assertEqual(names, ["重点关注", "跨平台共振", "新上榜", "数据哨兵"])
+        self.assertEqual(len(msg["sections"][0]["items"]), 2)  # bilibili + weibo watch hits
+        self.assertEqual(msg["sections"][0]["items"][0]["label"], "B站 #1")
+        self.assertIn("命中 AI", msg["sections"][0]["items"][0]["note"])
+        self.assertEqual(msg["sections"][1]["items"][0]["title"], "AI 新突破发布")
+        self.assertEqual(msg["sections"][2]["items"][0]["title"], "AI 新突破发布")
+        self.assertIn("2026-12-23", msg["title"])
+        self.assertIn("完整简报：https://example.com/brief", msg["footer"])
+        self.assertEqual(len(msg["keys"]), 5)  # 2 watch hits + 1 cross + 1 new + 1 alert
+
+        # English message
+        en_data = self._data(watch="AI", lang="en")
+        en_msg = hot.build_notify_message(en_data, lang="en", max_items=5)
+        self.assertEqual([s["name"] for s in en_msg["sections"]],
+                         ["Watchlist", "Cross-platform topics", "New entries", "Sentinel alerts"])
+        self.assertIn("Daily Hot Brief", en_msg["title"])
+        self.assertIn("match: AI", en_msg["sections"][0]["items"][0]["note"])
+        self.assertIn("platforms", en_msg["meta"])
+
+        # --only filters
+        watch_only = hot.build_notify_message(data, lang="zh", only="watch")
+        self.assertEqual([s["name"] for s in watch_only["sections"]], ["重点关注"])
+        alerts_only = hot.build_notify_message(data, lang="zh", only="alerts")
+        self.assertEqual([s["name"] for s in alerts_only["sections"]], ["数据哨兵"])
+
+        # max_items hides the tail but keeps the count
+        capped = hot.build_notify_message(data, lang="zh", max_items=1)
+        self.assertTrue(all(len(s["items"]) == 1 for s in capped["sections"]))
+        self.assertGreater(capped["sections"][0]["hidden"], 0)
+        self.assertEqual(len(capped["keys"]), len(capped["sections"]))
+        # state advances for every fresh item (including hidden ones) so old entries never drip back
+        self.assertEqual(len(capped["state_keys"]), 5)
+
+        # incremental: seen keys are filtered out; all seen -> no sections
+        seen = {k: "t" for k in msg["keys"]}
+        self.assertEqual(hot.build_notify_message(data, lang="zh", seen=seen)["sections"], [])
+        partial = hot.build_notify_message(data, lang="zh", seen={msg["keys"][0]: "t"})
+        self.assertEqual(len(partial["keys"]), len(msg["keys"]) - 1)
+
+    def test_payloads_per_channel(self):
+        data = self._data(watch="AI")
+        msg = hot.build_notify_message(data, lang="zh", page_url="https://example.com/brief")
+        kinds = {
+            "wecom": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=K",
+            "feishu": "https://open.feishu.cn/open-apis/bot/v2/hook/K",
+            "dingtalk": "https://oapi.dingtalk.com/robot/send?access_token=K",
+            "slack": "https://hooks.slack.com/services/T/B/X",
+            "discord": "https://discord.com/api/webhooks/1/2",
+            "telegram": "https://api.telegram.org/botTOKEN/sendMessage?chat_id=42",
+            "ntfy": "https://ntfy.sh/my-topic",
+            "bark": "https://api.day.app/KEY",
+            "json": "https://example.com/hook",
+        }
+        reqs = {}
+        for kind, url in kinds.items():
+            text = hot.render_webhook_text(msg, kind)
+            reqs[kind] = hot._build_webhook_request(kind, url, msg, text)
+        wecom = reqs["wecom"][1]
+        self.assertEqual(wecom["msgtype"], "markdown")
+        self.assertIn("## 每日热点简报", wecom["markdown"]["content"])
+        self.assertIn("[AI 新突破发布](https://example.com/1)", wecom["markdown"]["content"])
+        self.assertIn("### 重点关注", wecom["markdown"]["content"])
+
+        feishu = reqs["feishu"][1]
+        self.assertEqual(feishu["msg_type"], "post")
+        post = feishu["content"]["post"]["zh_cn"]
+        self.assertIn("每日热点简报", post["title"])
+        links = [node for row in post["content"] for node in row if node.get("tag") == "a"]
+        self.assertTrue(links)
+        self.assertEqual(links[0]["href"], "https://example.com/1")
+        self.assertEqual(links[0]["text"], "AI 新突破发布")
+
+        ding = reqs["dingtalk"][1]
+        self.assertEqual(ding["msgtype"], "markdown")
+        self.assertIn("每日热点简报", ding["markdown"]["title"])
+        self.assertIn("重点关注", ding["markdown"]["text"])
+
+        slack_text = reqs["slack"][1]["text"]
+        self.assertIn("*每日热点简报", slack_text)
+        self.assertIn("<https://example.com/1|AI 新突破发布>", slack_text)
+
+        discord = reqs["discord"][1]
+        self.assertEqual(discord["allowed_mentions"], {"parse": []})
+        self.assertIn("[AI 新突破发布](https://example.com/1)", discord["content"])
+
+        tg = reqs["telegram"][1]
+        self.assertEqual(tg["parse_mode"], "HTML")
+        self.assertIn('<a href="https://example.com/1">AI 新突破发布</a>', tg["text"])
+        self.assertTrue(tg["disable_web_page_preview"])
+
+        ntfy_url, ntfy_payload, ntfy_headers, ntfy_body = reqs["ntfy"]
+        self.assertIsNone(ntfy_payload)
+        self.assertIn("text/plain", ntfy_headers["Content-Type"])
+        self.assertEqual(ntfy_headers["Click"], "https://example.com/brief")
+        self.assertIn("AI 新突破发布".encode("utf-8"), ntfy_body)
+
+        bark = reqs["bark"][1]
+        self.assertEqual(bark["url"], "https://example.com/brief")
+        self.assertIn("AI 新突破发布", bark["body"])
+        self.assertEqual(bark["group"], "social-hot")
+
+        generic = reqs["json"][1]
+        self.assertEqual(generic["source"], "social-hot")
+        self.assertEqual(generic["version"], hot.__version__)
+        self.assertIn("每日热点简报", generic["text"])
+
+        # English Feishu posts use the en_us locale key
+        en_msg = hot.build_notify_message(self._data(watch="AI", lang="en"), lang="en")
+        en_post = hot._build_webhook_request("feishu", kinds["feishu"], en_msg,
+                                             hot.render_webhook_text(en_msg, "feishu"))[1]
+        self.assertIn("en_us", en_post["content"]["post"])
+
+    def test_trimming_and_markup_escaping(self):
+        items = [{"rank": r, "title": f"很长的标题{r}" + "长" * 60, "url": f"https://example.com/{r}",
+                  "heat": None, "heat_label": None} for r in range(1, 6)]
+        tmp2 = tempfile.mkdtemp(prefix="social-hot-trim-")
+        self.addCleanup(shutil.rmtree, tmp2, ignore_errors=True)
+        old_tmp = self.tmp
+        self.tmp = tmp2
+        try:
+            for i, slug in enumerate(("bilibili", "weibo", "zhihu", "douyin")):
+                self.write_snapshot(slug, f"20261223T100{i}00000000",
+                                    f"2026-12-23T10:{i}0:00+08:00", items)
+        finally:
+            self.tmp = old_tmp
+        prev = hot._LANG
+        hot.set_lang("zh")
+        try:
+            data = hot.brief_snapshots(tmp2, date="2026-12-23", top=5, watch="标题")
+        finally:
+            hot.set_lang(prev)
+        msg = hot.build_notify_message(data, lang="zh", max_items=0)
+        self.assertEqual(len(msg["sections"][0]["items"]), 20)
+        for kind, limit, unit, must_trim in (("discord", 1900, "chars", True), ("wecom", 3800, "bytes", True),
+                                             ("bark", 900, "chars", True), ("telegram", 3800, "chars", False)):
+            text = hot.render_webhook_text(msg, kind)
+            size = len(text.encode("utf-8")) if unit == "bytes" else len(text)
+            self.assertLessEqual(size, limit, f"{kind} exceeded budget")
+            if must_trim:
+                self.assertIn("未显示", text)
+        post = hot._build_webhook_request("feishu", "https://open.feishu.cn/open-apis/bot/v2/hook/K",
+                                          msg, "")[1]
+        rows = post["content"]["post"]["zh_cn"]["content"]
+        self.assertTrue(any(node.get("tag") == "a" for row in rows for node in row))
+        post_chars = sum(len(str(node.get("text") or "")) for row in rows for node in row)
+        self.assertLessEqual(post_chars, 3800)
+
+        # hostile titles must not break markup or ping mentions
+        hostile = {"rank": 1, "title": "坏]标题[ <script>@everyone</script> | x", "url": "https://example.com/a)b",
+                   "heat": None, "heat_label": None}
+        evil_msg = {
+            "title": "T", "meta": "M", "footer": "", "lang": "zh", "keys": [],
+            "sections": [{"name": "S", "items": [{
+                "key": "k", "label": "L", "title": hostile["title"], "url": hostile["url"], "note": "",
+            }], "hidden": 0}],
+        }
+        md = hot._render_notify_blocks(evil_msg, evil_msg["sections"], "md")
+        self.assertNotIn("[坏]", md)  # brackets replaced so the markdown link stays intact
+        self.assertIn("［", md)
+        self.assertIn("https://example.com/a)b", md)  # unsafe URL is appended as plain text
+        slack_text = hot._render_notify_blocks(evil_msg, evil_msg["sections"], "slack")
+        self.assertNotIn("<script>", slack_text)
+        self.assertIn("&lt;script&gt;", slack_text)
+        self.assertNotIn("| x>", slack_text)
+        tg_text = hot._render_notify_blocks(evil_msg, evil_msg["sections"], "telegram")
+        self.assertNotIn("<script>", tg_text)
+        self.assertIn("&lt;script&gt;", tg_text)
+        self.assertIn('<a href="https://example.com/a)b">', tg_text)
+        # a URL containing quotes is never placed into the href attribute
+        quoted_msg = {
+            "title": "T", "meta": "M", "footer": "", "lang": "zh", "keys": [],
+            "sections": [{"name": "S", "items": [{
+                "key": "k", "label": "L", "title": "t", "url": 'https://example.com/"onmouseover="x', "note": "",
+            }], "hidden": 0}],
+        }
+        quoted_tg = hot._render_notify_blocks(quoted_msg, quoted_msg["sections"], "telegram")
+        self.assertNotIn("<a href=", quoted_tg)
+
+    def test_webhook_outcome(self):
+        ok, err = hot._webhook_outcome("wecom", 200, '{"errcode":0,"errmsg":"ok"}')
+        self.assertTrue(ok)
+        ok, err = hot._webhook_outcome("wecom", 200, '{"errcode":93000,"errmsg":"invalid webhook url"}')
+        self.assertFalse(ok)
+        self.assertIn("93000", err)
+        ok, err = hot._webhook_outcome("dingtalk", 200, '{"errcode":310000,"errmsg":"keywords not in content"}')
+        self.assertFalse(ok)
+        ok, err = hot._webhook_outcome("feishu", 200, '{"code":19021,"msg":"sign match fail"}')
+        self.assertFalse(ok)
+        ok, _ = hot._webhook_outcome("feishu", 200, '{"StatusCode":0,"StatusMessage":"success"}')
+        self.assertTrue(ok)
+        ok, err = hot._webhook_outcome("slack", 400, "invalid_token")
+        self.assertFalse(ok)
+        self.assertIn("http_400", err)
+        ok, err = hot._webhook_outcome("telegram", 200, '{"ok":false,"description":"Bad Request: chat not found"}')
+        self.assertFalse(ok)
+        ok, _ = hot._webhook_outcome("telegram", 200, '{"ok":true,"result":{}}')
+        self.assertTrue(ok)
+        ok, _ = hot._webhook_outcome("bark", 200, '{"code":200,"message":"success"}')
+        self.assertTrue(ok)
+        ok, err = hot._webhook_outcome("bark", 200, '{"code":400,"message":"bad key"}')
+        self.assertFalse(ok)
+        ok, _ = hot._webhook_outcome("discord", 204, "")
+        self.assertTrue(ok)
+        # error details must never echo URLs
+        ok, err = hot._webhook_outcome("json", 400, '{"message":"bad hook https://secret.example/abc"}')
+        self.assertNotIn("secret.example", err)
+        self.assertIn("[url]", err)
+
+    def test_deliver_incremental_state_and_failures(self):
+        from unittest.mock import patch
+        data = self._data(watch="AI")
+        state = os.path.join(self.tmp, "state.json")
+        targets = hot.resolve_webhooks([
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=TOPSECRET",
+            "https://hooks.slack.com/services/T/B/SECRETPATH",
+        ])
+        calls = []
+
+        def fake_post(url, payload=None, **kwargs):
+            calls.append((url, payload, kwargs))
+            if "slack" in url:
+                return 200, "ok"
+            return 200, '{"errcode":0,"errmsg":"ok"}'
+
+        with patch.object(hot, "_post_webhook", side_effect=fake_post):
+            res = hot.notify_deliver(data, webhooks=targets, state_path=state)
+        self.assertEqual(res["status"], "sent")
+        self.assertEqual((res["sent"], res["failed"]), (2, 0))
+        self.assertTrue(res["state_updated"])
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("TOPSECRET", json.dumps(res))
+        self.assertNotIn("SECRETPATH", json.dumps(res))
+        self.assertEqual(calls[0][1]["msgtype"], "markdown")
+        self.assertEqual(calls[1][1], {"text": calls[1][1]["text"]})
+        with open(state, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(set(saved["seen"]), set(res["keys"]))
+        self.assertTrue(res["keys"])
+
+        # second run: nothing new -> no request at all
+        calls.clear()
+        with patch.object(hot, "_post_webhook", side_effect=fake_post):
+            res2 = hot.notify_deliver(data, webhooks=targets, state_path=state)
+        self.assertEqual(res2["status"], "no_changes")
+        self.assertEqual(calls, [])
+
+        # a new snapshot adds a brand new AI item -> only that item is pushed
+        self.write_snapshot("weibo", "20261223T110000000000", "2026-12-23T11:00:00+08:00", [
+            self._it(1, "AI 新突破发布", 500), self._it(2, "全新的AI话题", 450)], limit=3)
+        data2 = self._data(watch="AI")
+        calls.clear()
+        with patch.object(hot, "_post_webhook", side_effect=fake_post):
+            res3 = hot.notify_deliver(data2, webhooks=targets, state_path=state)
+        self.assertEqual(res3["status"], "sent")
+        self.assertTrue(res3["keys"])
+        self.assertTrue(set(res3["keys"]).isdisjoint(set(res["keys"])))
+        sent_text = calls[1][1]["text"]
+        self.assertIn("全新的AI话题", sent_text)
+        self.assertNotIn("AI 新突破发布", sent_text)
+
+        # all channels fail: state must not advance, so the next run retries the same keys
+        data3 = self._data(watch="AI")
+        self.write_snapshot("weibo", "20261223T120000000000", "2026-12-23T12:00:00+08:00", [
+            self._it(1, "AI 新突破发布", 500), self._it(2, "全新的AI话题", 450),
+            self._it(3, "又一个AI消息", 400)], limit=3)
+        data3 = self._data(watch="AI")
+        with open(state, "r", encoding="utf-8") as fh:
+            seen_before = json.load(fh)["seen"]
+        with patch.object(hot, "_post_webhook", return_value=(500, '{"message":"boom"}')):
+            res4 = hot.notify_deliver(data3, webhooks=targets, state_path=state)
+        self.assertEqual(res4["status"], "failed")
+        self.assertEqual((res4["sent"], res4["failed"]), (0, 2))
+        self.assertFalse(res4.get("state_updated"))
+        with open(state, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["seen"], seen_before)
+        # retry succeeds -> the unseen keys from the failed run are delivered now
+        calls.clear()
+        with patch.object(hot, "_post_webhook", side_effect=fake_post):
+            res5 = hot.notify_deliver(data3, webhooks=targets, state_path=state)
+        self.assertEqual(res5["status"], "sent")
+        self.assertEqual(set(res5["keys"]), set(res4["keys"]))
+
+        # partial failure still counts as delivered somewhere and advances state
+        with patch.object(hot, "_post_webhook", side_effect=[(200, '{"errcode":0}'), (400, "bad")]):
+            res6 = hot.notify_deliver(self._data(watch="AI"), webhooks=targets, state_path=state,
+                                      mode="digest")
+        self.assertEqual(res6["status"], "partial")
+        self.assertEqual((res6["sent"], res6["failed"]), (1, 1))
+
+        # digest mode ignores state and resends everything
+        calls.clear()
+        with patch.object(hot, "_post_webhook", side_effect=fake_post):
+            res7 = hot.notify_deliver(data3, webhooks=targets, state_path=state, mode="digest")
+        self.assertEqual(res7["status"], "sent")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(res7["keys"])
+
+    def test_deliver_dry_run_and_errors(self):
+        data = self._data(watch="AI")
+        res = hot.notify_deliver(data, dry_run=True)
+        self.assertEqual(res["status"], "dry_run")
+        self.assertIn("每日热点简报", res["message"])
+        self.assertIn("重点关注", res["message"])
+        targets = hot.resolve_webhooks(["https://ntfy.sh/topic-x", "https://example.com/hook"])
+        res = hot.notify_deliver(data, webhooks=targets, dry_run=True)
+        self.assertEqual([p["kind"] for p in res["previews"]], ["ntfy", "json"])
+        self.assertNotIn("topic-x", json.dumps(res["previews"]))
+        with self.assertRaises(ValueError):
+            hot.notify_deliver(data)
+        # dry-run never writes state
+        state = os.path.join(self.tmp, "dry-state.json")
+        hot.notify_deliver(data, dry_run=True, state_path=state)
+        self.assertFalse(os.path.exists(state))
+
+    def test_notify_cli(self):
+        old_env = os.environ.pop("SOCIAL_HOT_WEBHOOKS", None)
+        old_files = hot._NOTIFY_DEFAULT_FILES
+        hot._NOTIFY_DEFAULT_FILES = ()
+        state = os.path.join(self.tmp, "cli-state.json")
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = hot.main(["notify", "--dir", self.tmp, "--watch", "AI", "--dry-run", "--state", state])
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("dry-run", out)
+            self.assertIn("每日热点简报", out)
+            self.assertIn("重点关注", out)
+            self.assertFalse(os.path.exists(state))
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = hot.main(["notify", "--dir", self.tmp, "--watch", "AI", "--dry-run",
+                               "--state", state, "--format", "json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["status"], "dry_run")
+            self.assertTrue(payload["keys"])
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = hot.main(["notify", "--dir", self.tmp, "--watch", "AI", "--lang", "en",
+                               "--dry-run", "--state", state])
+            self.assertEqual(rc, 0)
+            self.assertIn("Watchlist", buf.getvalue())
+
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = hot.main(["notify", "--dir", self.tmp, "--only", "watch", "--dry-run"])
+            self.assertEqual(rc, 2)
+            self.assertIn("--only watch requires watch keywords", err.getvalue())
+
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = hot.main(["notify", "--dir", self.tmp, "--watch", "AI"])
+            self.assertEqual(rc, 2)
+            self.assertIn("no webhook configured", err.getvalue())
+
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = hot.main(["notify", "--dir", self.tmp, "--watch", "AI", "--dry-run",
+                               "--page-url", "javascript:alert(1)"])
+            self.assertEqual(rc, 2)
+            self.assertIn("--page-url", err.getvalue())
+
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = hot.main(["notify", "--dir", self.tmp, "--watch", "AI", "--dry-run",
+                               "--webhook", "ftp://example.com/x"])
+            self.assertEqual(rc, 2)
+            self.assertIn("webhook", err.getvalue())
+
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = hot.main(["notify", "--dir", self.tmp, "--watch", "AI", "--dry-run",
+                               "--platform", "myspace"])
+            self.assertEqual(rc, 2)
+            self.assertIn("Unknown platform", err.getvalue())
+
+            # dry-run with explicit webhook previews the channel rendering, masked
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = hot.main(["notify", "--dir", self.tmp, "--watch", "AI", "--dry-run",
+                               "--webhook", "https://hooks.slack.com/services/T/B/CLI-SECRET",
+                               "--state", state])
+            self.assertEqual(rc, 0)
+            self.assertIn("slack", buf.getvalue())
+            self.assertNotIn("CLI-SECRET", buf.getvalue())
+        finally:
+            hot._NOTIFY_DEFAULT_FILES = old_files
+            if old_env is not None:
+                os.environ["SOCIAL_HOT_WEBHOOKS"] = old_env
+
+    def test_schedule_notify_spec_and_cli(self):
+        tmp = tempfile.mkdtemp(prefix="social-hot-sched-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        spec = hot.build_schedule_spec(
+            skill_dir=tmp + "/skill", snap_dir=tmp + "/snap", brief_dir=tmp + "/web",
+            python="/usr/bin/python3", watch="AI,政策", proxy="auto", lang="en",
+            notify=True, notify_file=tmp + "/hooks.txt", notify_mode="digest",
+        )
+        self.assertIsNotNone(spec["notify_cmd"])
+        self.assertIn("notify", spec["notify_cmd"])
+        self.assertIn("--webhook-file", spec["notify_cmd"])
+        self.assertIn("--state", spec["notify_cmd"])
+        self.assertIn("digest", spec["notify_cmd"])
+        self.assertIn("--watch", spec["notify_cmd"])
+        self.assertIn("AI,政策", spec["notify_cmd"])
+        self.assertIn("--proxy", spec["notify_cmd"])
+        self.assertIn("--lang", spec["notify_cmd"])
+        self.assertTrue(spec["notify_state"].endswith(".notify-state.json"))
+        collect = hot._collect_shell(spec)
+        self.assertIn("notify", collect)
+        self.assertLess(collect.index("brief"), collect.index("notify"))
+        plist_collect = hot.launchd_plists(spec)["collect"]["ProgramArguments"][2]
+        self.assertIn("notify", plist_collect)
+        block = hot.cron_block(spec)
+        self.assertIn("notify", block)
+
+        plain = hot.build_schedule_spec(
+            skill_dir=tmp + "/skill", snap_dir=tmp + "/snap", brief_dir=tmp + "/web",
+            python="/usr/bin/python3")
+        self.assertIsNone(plain["notify_cmd"])
+        self.assertNotIn("notify", hot._collect_shell(plain))
+
+        hooks = os.path.join(tmp, "hooks.txt")
+        with open(hooks, "w", encoding="utf-8") as fh:
+            fh.write("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SCHEDSECRET\n")
+        base = ["schedule", "install", "--backend", "cron", "--dry-run",
+                "--snap-dir", tmp + "/snap", "--brief-dir", tmp + "/web"]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = hot.main(base + ["--notify"])
+        self.assertEqual(rc, 2)
+        self.assertIn("webhook list", err.getvalue())
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(base + ["--notify", "--notify-webhook-file", hooks])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("notify", out)
+        self.assertIn("hooks.txt", out)
+        self.assertNotIn("SCHEDSECRET", out)
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = hot.main(base + ["--notify", "--notify-webhook-file", tmp + "/missing.txt"])
+        self.assertEqual(rc, 2)
+        self.assertIn("webhook file not found", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,10 +1,10 @@
 # social-hot
 
-> 一个开源的 **Agent Skill**：让 AI 助手一键抓取 20 个国内外主流平台的公开热榜，外加任意自定义 RSS/Atom 订阅源，做话题聚类与趋势分析，并生成可交互的每日热点网页。
+> 一个开源的 **Agent Skill**：让 AI 助手一键抓取 20 个国内外主流平台的公开热榜，外加任意自定义 RSS/Atom 订阅源，做话题聚类与趋势分析，生成可交互的每日热点网页，并可在命中关注词或有新热点时推送到飞书 / 企业微信 / 钉钉 / Slack / Discord / Telegram 等群机器人。
 
 [![tests](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml/badge.svg)](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-0.13.0-blue)
+![Version](https://img.shields.io/badge/version-0.14.0-blue)
 
 支持平台：**B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads、Google Trends、Hacker News、GitHub、Bluesky、Mastodon、Wikipedia、App Store、Steam**（20 个主流平台）+ **RSS 订阅**（自定义 RSS/Atom 订阅源），共 21 个来源。
 
@@ -12,7 +12,7 @@
 
 把它放进你 AI 客户端的 skills 目录，新开一个对话直接说「看看今天的全网热榜」「帮我生成热点简报网页」，AI 就会自动完成抓取、分析、生成页面，并把结果讲给你听。你不需要记任何命令。
 
-> **English Quick Start**: social-hot is an Agent Skill for 20 social platforms (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit, Threads, Google Trends, Hacker News, GitHub, Bluesky, Mastodon, Wikipedia, App Store and Steam) plus custom RSS/Atom feeds (21 sources in total). Drop this folder into your agent's skills directory (e.g. `~/.claude/skills/social-hot` or your client's skills folder) with `SKILL.md` at its root, start a new chat, and ask for "today's social media hot lists", "cross-platform trending topics", "a daily trending brief webpage with a watchlist" or "fetch my RSS feeds". Zero Python dependencies (Python 3.9+ stdlib only). Bilingual output: the agent replies and generates the HTML page in English when you ask in English, and the page still has a zh/EN toggle. Watch rules support `!exclude`, `+term1+term2` (all-of) and `/regex/`. Free sources cover most platforms; X/TikTok/GitHub/Bluesky/Mastodon and other overseas platforms benefit from a proxy (`--proxy auto`), and YouTube/Reddit/Threads can optionally use your own API keys.
+> **English Quick Start**: social-hot is an Agent Skill for 20 social platforms (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit, Threads, Google Trends, Hacker News, GitHub, Bluesky, Mastodon, Wikipedia, App Store and Steam) plus custom RSS/Atom feeds (21 sources in total). Drop this folder into your agent's skills directory (e.g. `~/.claude/skills/social-hot` or your client's skills folder) with `SKILL.md` at its root, start a new chat, and ask for "today's social media hot lists", "cross-platform trending topics", "a daily trending brief webpage with a watchlist" or "fetch my RSS feeds". Zero Python dependencies (Python 3.9+ stdlib only). Bilingual output: the agent replies and generates the HTML page in English when you ask in English, and the page still has a zh/EN toggle. Watch rules support `!exclude`, `+term1+term2` (all-of) and `/regex/`. Free sources cover most platforms; X/TikTok/GitHub/Bluesky/Mastodon and other overseas platforms benefit from a proxy (`--proxy auto`), and YouTube/Reddit/Threads can optionally use your own API keys. Push notifications: `notify --dir snapshots --watch AI --dry-run` renders the message, and webhook targets (WeCom, Feishu, DingTalk, Slack, Discord, Telegram, ntfy, Bark, generic JSON) are auto-detected from the URL; scheduled runs only push items that were not pushed before.
 
 ---
 
@@ -27,6 +27,7 @@
 | 「哪些话题持续在榜、在升温、扩散路径是什么？」 | 基于多轮快照计算持续在榜、热度增速（无热度值时按排名上升）和跨平台扩散先后顺序 |
 | 「生成一个每日热点网页放桌面」 | 生成自包含 HTML 网页（内联样式与脚本，离线 `file://` 可直接打开）：<br>· **重点关注**：自定义关注词 + 预设词包（AI / 政策 / 财经 / 科技），支持 `!排除`、`+词1+词2` 同时包含、`/正则/` 规则，网页上随时输入或点选<br>· **自动标签与筛选**：8 类规则标签多选筛选，和搜索、平台筛选联动<br>· **共振结论**：一句话总结跨平台扩散路径<br>· **数据哨兵**：平台缺失、换榜异常、热度翻倍自动提醒<br>· **人工批注**：每条可写备注、只看批注、导出 Markdown<br>· **中英双语页面**：右上角一键切换，初始语言跟随你的提问语言<br>· 排名 sparkline、折叠列表、深浅色、历史归档与日期切换、过期提醒、快捷键 |
 | 「每天早中晚自动帮我更新这个网页」 | 把采集和简报刷新注册进系统自带的调度器（macOS launchd / Linux cron），无需打开 AI 客户端 |
+| 「有 AI 或政策相关的新热点时推到飞书/Slack」 | 把简报里的关注词命中、跨平台共振、新上榜与数据哨兵预警组装成消息，推送到企业微信、飞书、钉钉、Slack、Discord、Telegram、ntfy、Bark 或任意 JSON Webhook；增量模式下只推没推过的新内容，没有新内容不打扰，可并入定时任务 |
 
 ---
 
@@ -113,11 +114,37 @@ AI 会根据你当前使用的语言输出中文或英文结果；网页右上�
 
 想追踪博客、媒体或社区的更新，可以让 AI 加 `--rss-feed https://example.com/feed`（可重复），或把订阅地址写进 `rss-feeds.txt`（每行 `URL` 或 `名称 | URL`，`#` 开头为注释），放到当前目录或 `~/.config/social-hot/rss-feeds.txt`，也可以用环境变量 `SOCIAL_HOT_RSS_FEEDS`。配置后 `fetch all` / `doctor --live` 会自动把 `rss` 纳入抓取；`schedule install --rss-file ~/rss-feeds.txt` 可让定时任务也抓取订阅源。多个源会并发抓取、按发布时间倒序合并并去重，单个源失败会被跳过。
 
+### 推送通知（Webhook，可选）
+
+想让热点主动找到你，可以让 AI 把简报推送到群机器人：
+
+> 「把我关注词命中的新热点和跨平台共振推到飞书」「每天早上 9 点把热点简报发到企业微信群」
+
+支持 9 种通道（零依赖，全部用标准库直接 POST）：
+
+| 通道 | 地址格式 | 说明 |
+|---|---|---|
+| 企业微信群机器人 | `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...` | Markdown 消息，自动识别 |
+| 飞书 / Lark 群机器人 | `https://open.feishu.cn/open-apis/bot/v2/hook/...` | 富文本（post），标题可点击 |
+| 钉钉群机器人 | `https://oapi.dingtalk.com/robot/send?access_token=...` | Markdown 消息；若开了自定义关键词，建议设为「热点」（标题含「每日热点简报」） |
+| Slack | `https://hooks.slack.com/services/...` | Incoming Webhook（mrkdwn） |
+| Discord | `https://discord.com/api/webhooks/...` | 关闭了 `@everyone` 等提及，避免标题误触发 |
+| Telegram | `https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<ID>` | HTML 链接，需在 URL 里带 `chat_id` |
+| ntfy | `https://ntfy.sh/<topic>` | 纯文本推送；`Click` 头指向完整简报页 |
+| Bark（iOS） | `https://api.day.app/<KEY>` | JSON 推送，支持点击跳转 |
+| 通用 Webhook | 任意 `http(s)://...` | POST JSON：`{source, version, title, text, date, generated_at}` |
+
+- **配置方式**（优先级从高到低）：`--webhook URL` 或 `--webhook "kind | URL"`（可重复，kind 一般按域名自动识别）→ `--webhook-file FILE`（每行 `URL` 或 `kind | URL`，`#` 注释）→ 环境变量 `SOCIAL_HOT_WEBHOOKS`（逗号或换行分隔）→ 默认文件 `./notify-webhooks.txt`、`~/.config/social-hot/notify-webhooks.txt`。
+- **消息内容**（中英跟随 `--lang`）：重点关注命中（附命中规则）、跨平台共振（附一句结论）、新上榜、数据哨兵预警；`--only all|watch|alerts` 选章节，`--max-items N` 限每节条数（默认 5），`--page-url` 附完整简报链接。标题会自动截断到适合手机阅读的长度，各通道按自身载荷上限自动裁剪并在末尾提示「还有 N 条未显示」。
+- **增量推送**：默认 `--mode incremental`，状态文件（默认 `<快照目录>/.notify-state.json`，可用 `--state FILE` 指定）记录已推过的条目，只推新内容；没有新内容时不发送、不更新状态。至少一个通道发送成功才推进状态，全部失败下次自动重试。`--mode digest` 每次发送完整内容。
+- **预演与定时**：`--dry-run` 只渲染各通道消息不发送（不写状态）；`schedule install --notify --notify-webhook-file ~/notify-webhooks.txt` 会把推送接到每次定时刷新之后（沿用 `--watch` / `--proxy` / `--lang`）。`--proxy auto` 时 Slack / Discord / Telegram / ntfy 走 `intl`，企业微信 / 飞书 / 钉钉 / Bark 走 `cn`。
+- **密钥安全**：Webhook 地址相当于密钥，输出、JSON、日志里一律脱敏为 `scheme://host/***`，不会写进快照或审计日志；只接受 `http(s)` 地址。
+
 ## 工作原理
 
 1. `SKILL.md` 是给 AI 看的技能说明：规定什么时候触发、怎么执行、如何安全解读数据。
 2. AI 在对话中按需调用内部脚本 `scripts/hot.py`（纯 Python 标准库，本地执行），拿回结构化结果后再用人话讲给你或生成网页。
-3. 快照只保存在你指定的本地目录（成功结果才落盘，按时间戳命名，可限制保留份数自动清理）；关注词、筛选状态与你的批注只保存在你自己浏览器里，不上传。
+3. 快照只保存在你指定的本地目录（成功结果才落盘，按时间戳命名，可限制保留份数自动清理）；关注词、筛选状态与你的批注只保存在你自己浏览器里，不上传；Webhook 地址与增量推送状态只保存在你本机（或你指定的文件），推送内容只发往你自己配置的群机器人。
 
 ## 安全与治理
 
@@ -125,6 +152,7 @@ AI 会根据你当前使用的语言输出中文或英文结果；网页右上�
 - **最小权限、只读边界**：只读取公开接口，不对你的平台账号执行发帖、点赞等写操作；不需要管理员权限。
 - **输出安全**：网页全部 HTML 转义，只允许 `http(s)` 链接生成超链接，嵌入 JSON 做防闭合转义，无任何外部脚本/样式依赖。
 - **审计链路**：快照自带采集时间与数据源信息，抓取可留下 JSONL 审计记录（只记状态、条数、错误码和耗时，不记 URL 或密钥）。
+- **密钥与凭据**：平台 Key/Token 只从环境变量读取；Webhook 地址视为密钥，终端输出与 JSON 结果只显示脱敏后的 `scheme://host/***`，通道错误信息里的 URL 会被替换为 `[url]`，不会写进快照、网页或审计日志；`--webhook` 命令行参数可能出现在你的 shell 历史中，介意时可改用配置文件或环境变量。
 - **供应链简单**：不依赖任何第三方 Python 包、不加载外部脚本，单文件源码便于审查；订阅版本 tag 使用更稳妥。
 
 ## 已知限制
@@ -136,6 +164,7 @@ AI 会根据你当前使用的语言输出中文或英文结果；网页右上�
 5. 平台接口随时可能调整，抓取失败时请如实参考返回的错误码（`http_403` 风控、`http_429` 限流、`timeout` 超时、`parse_error` 页面改版等）。可先跑 `doctor --live` 定位是网络、风控还是缺凭据。
 6. GitHub Trending、Bluesky、Mastodon 等海外平台在部分网络下需要代理；Google Trends / App Store / Steam 可用 `--region` 切换国家或地区（`UK` 自动映射为 `GB`）。
 7. RSS 订阅源没有统一的热度数值（按发布时间排序，来源名作为标注），且各站 XML 结构差异较大；订阅源需自行提供，个别站点可能需要代理才能访问。
+8. 推送通知为单次尝试、不自动重试（失败时状态不推进，下一轮定时任务会重新推送未送达的条目）；Discord / Bark 等小载荷通道会裁剪较多条目；Telegram / Slack / Discord 在部分网络下需 `--proxy auto`；钉钉若开启自定义关键词，需保证关键词出现在消息里（默认标题含「热点」）。
 
 ## 项目结构与开发者
 
