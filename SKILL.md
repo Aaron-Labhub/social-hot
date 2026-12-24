@@ -1,6 +1,6 @@
 ---
 name: social-hot
-description: Cross-platform social media hot-list and trending topics Skill covering 21 sources (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit, Threads, Google Trends, Hacker News, GitHub, Bluesky, Mastodon, Wikipedia, App Store, Steam and custom RSS/Atom feeds) with cross-platform topic clustering, snapshot diff, persistence/heat-growth/diffusion trend analysis, bilingual (zh/en) Markdown/CLI/self-contained HTML dashboards with client-side language toggle, watchlist briefs with advanced rules (!exclude, +a+b all-of, /regex/), scheduled snapshots and webhook push notifications (WeCom, Feishu, DingTalk, Slack, Discord, Telegram, ntfy, Bark, generic JSON) with incremental state. Use when the user asks for social media trends, hot lists, trending topics, viral topics, 全网热榜, 今日热点, 热点追踪, 趋势分析, 热点简报, RSS 订阅, 自定义订阅源, 消息推送, 推送到飞书/企业微信/钉钉/Slack, or webhook notifications.
+description: Cross-platform social media hot-list and trending topics Skill covering 21 sources (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit, Threads, Google Trends, Hacker News, GitHub, Bluesky, Mastodon, Wikipedia, App Store, Steam and custom RSS/Atom feeds) with cross-platform topic clustering, snapshot diff, persistence/heat-growth/diffusion trend analysis, bilingual (zh/en) Markdown/CLI/self-contained HTML dashboards with client-side language toggle, watchlist briefs with advanced rules (!exclude, +a+b all-of, /regex/), scheduled snapshots and webhook push notifications across 21 channels (WeCom, Feishu/Lark, DingTalk, Bark, Slack, Discord, Telegram, WhatsApp, LINE, Viber, Signal, Matrix, Microsoft Teams, Google Chat, Webex, Mattermost, Rocket.Chat, ntfy, Pushover, Gotify, generic JSON) with incremental state. Use when the user asks for social media trends, hot lists, trending topics, viral topics, 全网热榜, 今日热点, 热点追踪, 趋势分析, 热点简报, RSS 订阅, 自定义订阅源, 消息推送, 推送到飞书/企业微信/钉钉/Slack/WhatsApp/Telegram/Teams, or webhook notifications.
 ---
 
 # social-hot
@@ -81,7 +81,9 @@ python3 -IB scripts/hot.py brief --dir snapshots --format html --output-dir web 
 # fetch 审计日志（JSONL，不含 URL/凭据）
 python3 -IB scripts/hot.py fetch all --limit 10 --save-dir snapshots --audit-log web/audit.jsonl --proxy auto
 
-# 推送通知：把关注词命中 / 跨平台共振 / 新上榜 / 数据哨兵预警推到群机器人（先 --dry-run 预览）
+# 推送通知：列出全部 21 种通道（用户选平台用）；把关注词命中 / 共振 / 新上榜 / 预警推到群机器人（先 --dry-run 预览）
+python3 -IB scripts/hot.py notify --channels
+python3 -IB scripts/hot.py notify --channels --format json
 python3 -IB scripts/hot.py notify --dir snapshots --watch "AI,政策" --dry-run
 python3 -IB scripts/hot.py notify --dir snapshots --watch "AI,政策" --webhook-file ~/notify-webhooks.txt
 python3 -IB scripts/hot.py notify --dir snapshots --watch-pack ai --only watch --page-url https://example.com/brief
@@ -109,7 +111,8 @@ python3 -IB scripts/hot.py schedule uninstall
 - `--no-cluster`：`fetch all` 时关闭跨平台话题聚类（JSON 中 `cross_platform` 为 `null`）
 - `--rss-feed URL`：自定义 RSS/Atom 订阅地址，可重复传入（`fetch`、`doctor --live`）
 - `--rss-file FILE`：订阅列表文件，每行 `URL` 或 `Name | URL`，`#` 开头为注释（`fetch`、`doctor --live`、`schedule install`）
-- `--webhook SPEC`：推送地址，`URL` 或 `kind | URL`，可重复；kind 按域名自动识别（`wecom` / `feishu` / `dingtalk` / `slack` / `discord` / `telegram` / `ntfy` / `bark` / `json`）
+- `--channels`：列出全部推送通道（kind、URL 写法、说明），配合 `--format json` 便于用户挑选要接入的平台
+- `--webhook SPEC`：推送地址，`URL` 或 `kind | URL`，可重复；kind 按域名自动识别（21 种：`wecom` / `feishu` / `dingtalk` / `bark` / `slack` / `discord` / `telegram` / `whatsapp` / `line` / `viber` / `signal` / `matrix` / `teams` / `googlechat` / `webex` / `mattermost` / `rocketchat` / `ntfy` / `pushover` / `gotify` / `json`）
 - `--webhook-file FILE`：推送地址列表文件，每行 `URL` 或 `kind | URL`（`notify`；`schedule install --notify-webhook-file FILE`）
 - `--only all|watch|alerts`、`--mode incremental|digest`、`--max-items N`、`--state FILE` / `--no-state`、`--page-url URL`、`--dry-run`：仅 `notify` 使用（见下文「推送通知」）
 - `--save-dir DIR`：`fetch` 时把成功结果存为快照（`<DIR>/<platform>/<时间戳>.json`），供 `diff` 使用
@@ -141,14 +144,20 @@ python3 -IB scripts/hot.py schedule uninstall
 ## 推送通知（notify）
 
 - 作用：把当日简报里的「重点关注命中 / 跨平台共振 / 新上榜 / 数据哨兵预警」组装成一条消息，推送到用户自己配置的群机器人。不配置任何 webhook 时该子命令报错退出（不会自行发往任何默认地址）。
-- 通道（按域名自动识别，或用 `kind | URL` 强制指定）：`wecom`（企业微信群机器人，Markdown）、`feishu`（飞书/Lark 群机器人，富文本 post，长链接渲染为可点击标题）、`dingtalk`（钉钉群机器人，Markdown）、`slack`（Incoming Webhook，mrkdwn）、`discord`（Webhook，已关闭 `@everyone` 等提及）、`telegram`（Bot，HTML 链接，URL 必须带 `chat_id=<id>` 查询参数）、`ntfy`（纯文本，`Click` 头指向简报页）、`bark`（JSON，支持点击跳转）、`json`（任意 `http(s)` 地址，POST `{source, version, title, text, date, generated_at}`）。
+- 通道（共 21 种；用户想「接入哪些平台」时先跑 `notify --channels` 或 `notify --channels --format json` 给出清单让用户选，再按对应 URL 写法收集凭据）：
+  - **国内**：`wecom` 企业微信群机器人（Markdown）、`feishu` 飞书/Lark 群机器人（富文本 post，长链接为可点击标题）、`dingtalk` 钉钉群机器人（Markdown）、`bark` Bark iOS（JSON，900 字符）。
+  - **海外 IM 与团队协作**：`slack`（mrkdwn）、`discord`（关闭 @everyone 提及，1900 字符）、`telegram`（Bot HTML 链接，URL 必须带 `chat_id=`）、`whatsapp`（Cloud API：`graph.facebook.com/v21.0/<PHONE_ID>/messages?access_token=<TOKEN>&to=<PHONE>`，自由文本受 24 小时窗口限制）、`line`（Messaging API push：`api.line.me/v2/bot/message/push?to=<ID>&token=<CHANNEL_TOKEN>`）、`viber`（`chatapi.viber.com/pa/send_message?token=<AUTH_TOKEN>&receiver=<ID>`）、`signal`（自建 signal-cli-rest-api：`<host>/v2/send?number=<发送号>&recipients=<号码1,号码2>`，需显式 `signal |`）、`matrix`（`<homeserver>/_matrix/client/v3/rooms/<ROOM_ID>/send/m.room.message?access_token=<TOKEN>`，自动生成 txnId，HTML 渲染）、`teams`（Workflows 传入 Webhook → Adaptive Card；旧版 `webhook.office.com` 自动用 MessageCard）、`googlechat`（`chat.googleapis.com/v1/spaces/<SPACE>/messages?key=<KEY>&token=<TOKEN>`，cardsV2 卡片 + HTML 文本）、`webex`（`webexapis.com/v1/messages?roomId=<ID>&token=<BOT_TOKEN>`，Markdown）、`mattermost` / `rocketchat`（Incoming Webhook，Markdown，自建域名需显式写 kind）。
+  - **自建 / 个人推送**：`ntfy`（纯文本 + `Click` 头）、`pushover`（`api.pushover.net/1/messages.json?token=<APP>&user=<USER>`，表单提交，900 字符）、`gotify`（`<host>/message?token=<APP>`，Markdown，需显式写 kind）。
+  - **通用**：`json`（任意 `http(s)` 地址，POST `{source, version, title, text, date, generated_at}`）。
+- 凭据与目标 ID 一律写在 URL 查询参数里（`token` / `access_token` / `to` / `receiver` / `roomId` / `number` / `recipients` / `user` / `chat_id` …）；发送时自动移到各平台要求的请求头（`Authorization: Bearer`、`X-Viber-Auth-Token`）或请求体（JSON / 表单），并从 URL 中去掉。缺少必需参数时解析阶段就报错并说明缺什么（如 whatsapp 缺 `to`/`access_token`、matrix 不是 `/_matrix/.../rooms/.../send/m.room.message` 地址、pushover 缺 `user`）。自建/未知域名（signal、mattermost、rocketchat、gotify）必须在 URL 前显式写 `kind |`。
 - 配置优先级：`--webhook SPEC`（可重复）→ `--webhook-file FILE` → 环境变量 `SOCIAL_HOT_WEBHOOKS`（逗号或换行分隔）→ 默认文件 `./notify-webhooks.txt`、`~/.config/social-hot/notify-webhooks.txt`。文件每行 `URL` 或 `kind | URL`，`#` 开头为注释。
 - 内容与长度：章节顺序为 重点关注 → 跨平台共振 → 新上榜 → 数据哨兵；`--only all|watch|alerts` 选章节，`--max-items N` 限每节条数（默认 5，0 为全部），`--title` 自定义标题，`--page-url` 附完整简报链接（仅 `http(s)`）。标题按手机阅读长度截断（关注命中/新上榜 80 字、共振话题 60 字、预警 160 字），长链接在 Markdown/富文本通道渲染为可点击标题；各通道按自身载荷上限（企业微信 3800 字节、Discord 1900 字符、Bark 900 字符、Telegram 3800 字符、飞书/钉钉/Slack 4000 上下）从末尾裁剪并附「还有 N 条未显示」。
 - 增量状态：默认 `--mode incremental`，状态文件默认 `<快照目录>/.notify-state.json`（`--state FILE` 指定，`--no-state` 禁用）；已推过的条目（关注命中按平台+标题、共振按话题、新上榜按平台+标题、预警按内容哈希）不再重复，全部已推则 `status=no_changes` 且不发送。至少一个通道成功才推进状态，全部失败不推进（下轮重试）。`--mode digest` 每次发完整内容。`--dry-run` 只渲染不发送、不写状态（未配置通道时输出 Markdown 预览）。
 - 返回：`--format json` 输出 `status`（`sent` / `partial` / `failed` / `no_changes` / `dry_run`）、`sent` / `failed`、`targets`（每通道 `kind` / 脱敏 `target` / `ok` / `error_code` / `latency_ms` / `http_status`）、`keys`、`sections`、`state`。退出码：`sent` / `partial` / `no_changes` / `dry_run` 为 0，全部失败或配置错误为 2。
-- 代理：`--proxy auto` 时 Slack / Discord / Telegram / ntfy 归 `intl`，企业微信 / 飞书 / 钉钉 / Bark 归 `cn`，`json` 遵循 `all` 规则。
+- 代理：`--proxy auto` 时海外通道（slack / discord / telegram / whatsapp / line / viber / matrix / teams / googlechat / webex / ntfy / pushover）归 `intl`，国内通道（wecom / feishu / dingtalk / bark）归 `cn`，自建的 signal / gotify / mattermost / rocketchat 与 `json` 默认直连；可按通道单独覆盖，如 `--proxy slack=direct,matrix=http://127.0.0.1:7890`。
 - 定时：`schedule install --notify --notify-webhook-file FILE [--notify-mode incremental|digest]` 在每次定时刷新（fetch → brief）后追加 notify，沿用同一套 `--watch` / `--proxy` / `--lang`；未提供 `--notify-webhook-file` 时会检查 `~/.config/social-hot/notify-webhooks.txt` 等默认位置是否存在，否则报错提示。
-- 安全：Webhook 地址视为密钥，不打印、不写日志/快照/审计日志，输出与 JSON 中一律脱敏为 `scheme://host/***`；通道报错信息里的 URL 会替换为 `[url]`；仅接受 `http(s)` 地址。
+- 安全：Webhook 地址视为密钥，不打印、不写日志/快照/审计日志，输出与 JSON 中一律脱敏为 `scheme://host/***`；通道报错信息里的 URL 会替换为 `[url]`；仅接受 `http(s)` 地址；发送前用 `--dry-run` 让用户确认。
+- 平台前提（向用户说明，不要承诺免配置可用）：WhatsApp 需企业开发者账号与已验证号码且自由文本受 24 小时窗口限制；LINE / Viber / Webex / Matrix 需先创建 Bot 并取得令牌与目标 ID；Teams 需在 Workflows 里创建传入 Webhook；Signal 需自建 signal-cli-rest-api；Mattermost / Rocket.Chat / Gotify 需自建服务。
 
 ## 关注词规则语法
 

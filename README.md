@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml/badge.svg)](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-0.14.0-blue)
+![Version](https://img.shields.io/badge/version-0.15.0-blue)
 
 支持平台：**B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads、Google Trends、Hacker News、GitHub、Bluesky、Mastodon、Wikipedia、App Store、Steam**（20 个主流平台）+ **RSS 订阅**（自定义 RSS/Atom 订阅源），共 21 个来源。
 
@@ -12,7 +12,7 @@
 
 把它放进你 AI 客户端的 skills 目录，新开一个对话直接说「看看今天的全网热榜」「帮我生成热点简报网页」，AI 就会自动完成抓取、分析、生成页面，并把结果讲给你听。你不需要记任何命令。
 
-> **English Quick Start**: social-hot is an Agent Skill for 20 social platforms (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit, Threads, Google Trends, Hacker News, GitHub, Bluesky, Mastodon, Wikipedia, App Store and Steam) plus custom RSS/Atom feeds (21 sources in total). Drop this folder into your agent's skills directory (e.g. `~/.claude/skills/social-hot` or your client's skills folder) with `SKILL.md` at its root, start a new chat, and ask for "today's social media hot lists", "cross-platform trending topics", "a daily trending brief webpage with a watchlist" or "fetch my RSS feeds". Zero Python dependencies (Python 3.9+ stdlib only). Bilingual output: the agent replies and generates the HTML page in English when you ask in English, and the page still has a zh/EN toggle. Watch rules support `!exclude`, `+term1+term2` (all-of) and `/regex/`. Free sources cover most platforms; X/TikTok/GitHub/Bluesky/Mastodon and other overseas platforms benefit from a proxy (`--proxy auto`), and YouTube/Reddit/Threads can optionally use your own API keys. Push notifications: `notify --dir snapshots --watch AI --dry-run` renders the message, and webhook targets (WeCom, Feishu, DingTalk, Slack, Discord, Telegram, ntfy, Bark, generic JSON) are auto-detected from the URL; scheduled runs only push items that were not pushed before.
+> **English Quick Start**: social-hot is an Agent Skill for 20 social platforms (Bilibili, Douyin, TikTok, Weibo, Xiaohongshu, Zhihu, Kuaishou, WeChat, X, YouTube, Reddit, Threads, Google Trends, Hacker News, GitHub, Bluesky, Mastodon, Wikipedia, App Store and Steam) plus custom RSS/Atom feeds (21 sources in total). Drop this folder into your agent's skills directory (e.g. `~/.claude/skills/social-hot` or your client's skills folder) with `SKILL.md` at its root, start a new chat, and ask for "today's social media hot lists", "cross-platform trending topics", "a daily trending brief webpage with a watchlist" or "fetch my RSS feeds". Zero Python dependencies (Python 3.9+ stdlib only). Bilingual output: the agent replies and generates the HTML page in English when you ask in English, and the page still has a zh/EN toggle. Watch rules support `!exclude`, `+term1+term2` (all-of) and `/regex/`. Free sources cover most platforms; X/TikTok/GitHub/Bluesky/Mastodon and other overseas platforms benefit from a proxy (`--proxy auto`), and YouTube/Reddit/Threads can optionally use your own API keys. Push notifications: `notify --channels` lists 21 webhook channels (WeCom, Feishu/Lark, DingTalk, Bark, Slack, Discord, Telegram, WhatsApp, LINE, Viber, Signal, Matrix, Microsoft Teams, Google Chat, Webex, Mattermost, Rocket.Chat, ntfy, Pushover, Gotify, generic JSON); `notify --dir snapshots --watch AI --dry-run` renders the message and the channel kind is auto-detected from the URL; scheduled runs only push items that were not pushed before.
 
 ---
 
@@ -27,7 +27,7 @@
 | 「哪些话题持续在榜、在升温、扩散路径是什么？」 | 基于多轮快照计算持续在榜、热度增速（无热度值时按排名上升）和跨平台扩散先后顺序 |
 | 「生成一个每日热点网页放桌面」 | 生成自包含 HTML 网页（内联样式与脚本，离线 `file://` 可直接打开）：<br>· **重点关注**：自定义关注词 + 预设词包（AI / 政策 / 财经 / 科技），支持 `!排除`、`+词1+词2` 同时包含、`/正则/` 规则，网页上随时输入或点选<br>· **自动标签与筛选**：8 类规则标签多选筛选，和搜索、平台筛选联动<br>· **共振结论**：一句话总结跨平台扩散路径<br>· **数据哨兵**：平台缺失、换榜异常、热度翻倍自动提醒<br>· **人工批注**：每条可写备注、只看批注、导出 Markdown<br>· **中英双语页面**：右上角一键切换，初始语言跟随你的提问语言<br>· 排名 sparkline、折叠列表、深浅色、历史归档与日期切换、过期提醒、快捷键 |
 | 「每天早中晚自动帮我更新这个网页」 | 把采集和简报刷新注册进系统自带的调度器（macOS launchd / Linux cron），无需打开 AI 客户端 |
-| 「有 AI 或政策相关的新热点时推到飞书/Slack」 | 把简报里的关注词命中、跨平台共振、新上榜与数据哨兵预警组装成消息，推送到企业微信、飞书、钉钉、Slack、Discord、Telegram、ntfy、Bark 或任意 JSON Webhook；增量模式下只推没推过的新内容，没有新内容不打扰，可并入定时任务 |
+| 「有 AI 或政策相关的新热点时推到飞书/Slack」 | 把简报里的关注词命中、跨平台共振、新上榜与数据哨兵预警组装成消息，推送到企业微信、飞书、钉钉、Slack、Discord、Telegram、WhatsApp、LINE、Viber、Signal、Matrix、Teams、Google Chat、Webex、Mattermost、Rocket.Chat、ntfy、Pushover、Gotify、Bark 或任意 JSON Webhook；增量模式下只推没推过的新内容，没有新内容不打扰，可并入定时任务 |
 
 ---
 
@@ -120,24 +120,49 @@ AI 会根据你当前使用的语言输出中文或英文结果；网页右上�
 
 > 「把我关注词命中的新热点和跨平台共振推到飞书」「每天早上 9 点把热点简报发到企业微信群」
 
-支持 9 种通道（零依赖，全部用标准库直接 POST）：
+支持 **21 种通道**（零依赖，全部用标准库直接发送）；不确定怎么选或怎么写地址时，让 AI 跑 `notify --channels` 列出全部通道与 URL 写法（也支持 `--format json`）：
+
+**国内群机器人与推送**
 
 | 通道 | 地址格式 | 说明 |
 |---|---|---|
 | 企业微信群机器人 | `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...` | Markdown 消息，自动识别 |
 | 飞书 / Lark 群机器人 | `https://open.feishu.cn/open-apis/bot/v2/hook/...` | 富文本（post），标题可点击 |
 | 钉钉群机器人 | `https://oapi.dingtalk.com/robot/send?access_token=...` | Markdown 消息；若开了自定义关键词，建议设为「热点」（标题含「每日热点简报」） |
+| Bark（iOS） | `https://api.day.app/<KEY>` | JSON 推送，支持点击跳转 |
+
+**海外 IM 与团队协作**
+
+| 通道 | 地址格式 | 说明 |
+|---|---|---|
 | Slack | `https://hooks.slack.com/services/...` | Incoming Webhook（mrkdwn） |
 | Discord | `https://discord.com/api/webhooks/...` | 关闭了 `@everyone` 等提及，避免标题误触发 |
 | Telegram | `https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<ID>` | HTML 链接，需在 URL 里带 `chat_id` |
+| WhatsApp（Cloud API） | `https://graph.facebook.com/v21.0/<PHONE_NUMBER_ID>/messages?access_token=<TOKEN>&to=<PHONE>` | 官方 Cloud API；24 小时客服窗口内可发自由文本，之外需已审核模板 |
+| LINE（Messaging API） | `https://api.line.me/v2/bot/message/push?to=<USER_OR_GROUP_ID>&token=<CHANNEL_TOKEN>` | 推送给用户 / 群 / 房间，纯文本 |
+| Viber（REST Bot） | `https://chatapi.viber.com/pa/send_message?token=<AUTH_TOKEN>&receiver=<USER_ID>` | Bot 主动消息，纯文本 |
+| Signal | `signal \| http://127.0.0.1:8080/v2/send?number=%2B15550001111&recipients=%2B16660002222` | 经自建 signal-cli-rest-api 桥接；`recipients` 逗号分隔多个号码，需显式写 `signal \|` |
+| Matrix / Element | `https://matrix.example.org/_matrix/client/v3/rooms/<ROOM_ID>/send/m.room.message?access_token=<TOKEN>` | 自动生成 txnId，HTML 渲染（粗体 / 链接），按 `/_matrix/` 路径自动识别 |
+| Microsoft Teams | `https://<env>.logic.azure.com/workflows/<ID>/triggers/manual/paths/invoke?...&sig=<SIG>` | Workflows 传入 Webhook（Adaptive Card）；旧版 `webhook.office.com` 自动改用 MessageCard |
+| Google Chat | `https://chat.googleapis.com/v1/spaces/<SPACE>/messages?key=<KEY>&token=<TOKEN>` | 卡片消息（HTML 文本），链接可点击 |
+| Cisco Webex | `https://webexapis.com/v1/messages?roomId=<ROOM_ID>&token=<BOT_TOKEN>` | Markdown；也支持 `toPersonEmail=` |
+| Mattermost | `mattermost \| https://mattermost.example.com/hooks/<HOOK_ID>` | Incoming Webhook，Markdown；自建域名需显式写 `mattermost \|` |
+| Rocket.Chat | `rocketchat \| https://rocket.example.com/hooks/<HOOK_ID>` | Incoming Webhook，Markdown；自建域名需显式写 `rocketchat \|` |
+
+**自建 / 个人推送服务与通用 Webhook**
+
+| 通道 | 地址格式 | 说明 |
+|---|---|---|
 | ntfy | `https://ntfy.sh/<topic>` | 纯文本推送；`Click` 头指向完整简报页 |
-| Bark（iOS） | `https://api.day.app/<KEY>` | JSON 推送，支持点击跳转 |
+| Pushover | `https://api.pushover.net/1/messages.json?token=<APP_TOKEN>&user=<USER_KEY>` | 个人推送（iOS / Android / 桌面），1024 字符内 |
+| Gotify | `gotify \| https://gotify.example.com/message?token=<APP_TOKEN>` | 自建推送服务，Markdown；需显式写 `gotify \|` |
 | 通用 Webhook | 任意 `http(s)://...` | POST JSON：`{source, version, title, text, date, generated_at}` |
 
-- **配置方式**（优先级从高到低）：`--webhook URL` 或 `--webhook "kind | URL"`（可重复，kind 一般按域名自动识别）→ `--webhook-file FILE`（每行 `URL` 或 `kind | URL`，`#` 注释）→ 环境变量 `SOCIAL_HOT_WEBHOOKS`（逗号或换行分隔）→ 默认文件 `./notify-webhooks.txt`、`~/.config/social-hot/notify-webhooks.txt`。
+- **配置方式**（优先级从高到低）：`--webhook URL` 或 `--webhook "kind | URL"`（可重复，kind 一般按域名自动识别）→ `--webhook-file FILE`（每行 `URL` 或 `kind | URL`，`#` 注释）→ 环境变量 `SOCIAL_HOT_WEBHOOKS`（逗号或换行分隔）→ 默认文件 `./notify-webhooks.txt`、`~/.config/social-hot/notify-webhooks.txt`。凭据与目标 ID 一律写在 URL 查询参数里（`token` / `access_token` / `to` / `roomId` / `number` / `recipients` …），发送时会自动移到各平台要求的请求头或请求体，解析时缺参数会直接报错并说明缺什么。
 - **消息内容**（中英跟随 `--lang`）：重点关注命中（附命中规则）、跨平台共振（附一句结论）、新上榜、数据哨兵预警；`--only all|watch|alerts` 选章节，`--max-items N` 限每节条数（默认 5），`--page-url` 附完整简报链接。标题会自动截断到适合手机阅读的长度，各通道按自身载荷上限自动裁剪并在末尾提示「还有 N 条未显示」。
 - **增量推送**：默认 `--mode incremental`，状态文件（默认 `<快照目录>/.notify-state.json`，可用 `--state FILE` 指定）记录已推过的条目，只推新内容；没有新内容时不发送、不更新状态。至少一个通道发送成功才推进状态，全部失败下次自动重试。`--mode digest` 每次发送完整内容。
-- **预演与定时**：`--dry-run` 只渲染各通道消息不发送（不写状态）；`schedule install --notify --notify-webhook-file ~/notify-webhooks.txt` 会把推送接到每次定时刷新之后（沿用 `--watch` / `--proxy` / `--lang`）。`--proxy auto` 时 Slack / Discord / Telegram / ntfy 走 `intl`，企业微信 / 飞书 / 钉钉 / Bark 走 `cn`。
+- **预演与定时**：`--dry-run` 只渲染各通道消息不发送（不写状态）；`schedule install --notify --notify-webhook-file ~/notify-webhooks.txt` 会把推送接到每次定时刷新之后（沿用 `--watch` / `--proxy` / `--lang`）。
+- **代理**：`--proxy auto` 时海外通道（Slack、Discord、Telegram、WhatsApp、LINE、Viber、Matrix、Teams、Google Chat、Webex、ntfy、Pushover）走 `intl`，国内通道（企业微信、飞书、钉钉、Bark）走 `cn`，自建的 Signal / Gotify / Mattermost / Rocket.Chat 默认直连；也可以按通道单独指定，如 `--proxy slack=direct,matrix=http://127.0.0.1:7890`。
 - **密钥安全**：Webhook 地址相当于密钥，输出、JSON、日志里一律脱敏为 `scheme://host/***`，不会写进快照或审计日志；只接受 `http(s)` 地址。
 
 ## 工作原理
@@ -164,7 +189,7 @@ AI 会根据你当前使用的语言输出中文或英文结果；网页右上�
 5. 平台接口随时可能调整，抓取失败时请如实参考返回的错误码（`http_403` 风控、`http_429` 限流、`timeout` 超时、`parse_error` 页面改版等）。可先跑 `doctor --live` 定位是网络、风控还是缺凭据。
 6. GitHub Trending、Bluesky、Mastodon 等海外平台在部分网络下需要代理；Google Trends / App Store / Steam 可用 `--region` 切换国家或地区（`UK` 自动映射为 `GB`）。
 7. RSS 订阅源没有统一的热度数值（按发布时间排序，来源名作为标注），且各站 XML 结构差异较大；订阅源需自行提供，个别站点可能需要代理才能访问。
-8. 推送通知为单次尝试、不自动重试（失败时状态不推进，下一轮定时任务会重新推送未送达的条目）；Discord / Bark 等小载荷通道会裁剪较多条目；Telegram / Slack / Discord 在部分网络下需 `--proxy auto`；钉钉若开启自定义关键词，需保证关键词出现在消息里（默认标题含「热点」）。
+8. 推送通知为单次尝试、不自动重试（失败时状态不推进，下一轮定时任务会重新推送未送达的条目）；Discord / Bark / Pushover 等小载荷通道会裁剪较多条目；海外 IM 通道在部分网络下需 `--proxy auto`。各平台额外前提：WhatsApp Cloud API 需企业开发者账号与已验证号码，自由文本受 24 小时窗口限制；LINE / Viber / Webex / Matrix 需先创建对应 Bot 并取得令牌与目标 ID；Teams 需用 Workflows 创建传入 Webhook；Signal / Mattermost / Rocket.Chat / Gotify 需自建服务并显式写 `kind |`；钉钉若开启自定义关键词，需保证关键词出现在消息里（默认标题含「热点」）。
 
 ## 项目结构与开发者
 

@@ -52,7 +52,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -6505,45 +6505,123 @@ def run_schedule(action: str, *, skill_dir: str, snap_dir: str, brief_dir: str, 
 # Webhook notifications (notify)
 # --------------------------------------------------------------------------- #
 
-WEBHOOK_KINDS = ("wecom", "feishu", "dingtalk", "slack", "discord", "telegram", "ntfy", "bark", "json")
-WEBHOOK_KIND_LABELS = {
-    "wecom": "WeCom group bot (企业微信群机器人)",
-    "feishu": "Feishu / Lark group bot (飞书群机器人)",
-    "dingtalk": "DingTalk group bot (钉钉群机器人)",
-    "slack": "Slack incoming webhook",
-    "discord": "Discord webhook",
-    "telegram": "Telegram bot",
-    "ntfy": "ntfy topic",
-    "bark": "Bark (iOS)",
-    "json": "Generic JSON webhook",
-}
 _NOTIFY_DEFAULT_FILES = (
     os.path.join(".", "notify-webhooks.txt"),
     os.path.join(os.path.expanduser("~"), ".config", "social-hot", "notify-webhooks.txt"),
 )
+# Channel catalog: the single source of truth for kind detection, payload budgets,
+# proxy scope, docs and `notify --channels`. Credentials / target ids are passed as
+# query parameters of the webhook URL (token / access_token / to / roomId ...).
+WEBHOOK_CHANNELS: List[Dict[str, Any]] = [
+    # --- domestic group bots -------------------------------------------------
+    {"kind": "wecom", "name": "企业微信群机器人", "name_en": "WeCom group bot", "group": "cn",
+     "url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<KEY>",
+     "note": "Markdown 消息，按域名自动识别", "note_en": "Markdown message, auto-detected",
+     "proxy": "cn", "limit": 3800, "unit": "bytes", "dialect": "md"},
+    {"kind": "feishu", "name": "飞书 / Lark 群机器人", "name_en": "Feishu / Lark group bot", "group": "cn",
+     "url": "https://open.feishu.cn/open-apis/bot/v2/hook/<TOKEN>",
+     "note": "富文本 post，长链接显示为可点击标题", "note_en": "Rich-text post with clickable titles",
+     "proxy": "cn", "limit": 3800, "unit": "chars", "dialect": "post"},
+    {"kind": "dingtalk", "name": "钉钉群机器人", "name_en": "DingTalk group bot", "group": "cn",
+     "url": "https://oapi.dingtalk.com/robot/send?access_token=<TOKEN>",
+     "note": "Markdown；开了自定义关键词时建议设为「热点」",
+     "note_en": "Markdown; if keyword security is on, use 热点",
+     "proxy": "cn", "limit": 16000, "unit": "chars", "dialect": "md"},
+    {"kind": "bark", "name": "Bark（iOS）", "name_en": "Bark (iOS)", "group": "cn",
+     "url": "https://api.day.app/<KEY>",
+     "note": "JSON 推送，点击跳转简报页，900 字符", "note_en": "JSON push with click-through, 900 chars",
+     "proxy": "cn", "limit": 900, "unit": "chars", "dialect": "plain"},
+    # --- overseas IM & team chat --------------------------------------------
+    {"kind": "slack", "name": "Slack", "name_en": "Slack", "group": "intl",
+     "url": "https://hooks.slack.com/services/<T>/<B>/<X>",
+     "note": "Incoming Webhook（mrkdwn）", "note_en": "Incoming webhook (mrkdwn)",
+     "proxy": "intl", "limit": 3800, "unit": "chars", "dialect": "slack"},
+    {"kind": "discord", "name": "Discord", "name_en": "Discord", "group": "intl",
+     "url": "https://discord.com/api/webhooks/<ID>/<TOKEN>",
+     "note": "Webhook，已关闭 @everyone 等提及，1900 字符", "note_en": "Webhook, mentions disabled, 1900 chars",
+     "proxy": "intl", "limit": 1900, "unit": "chars", "dialect": "md"},
+    {"kind": "telegram", "name": "Telegram", "name_en": "Telegram", "group": "intl",
+     "url": "https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>",
+     "note": "Bot API，HTML 链接，URL 必须带 chat_id", "note_en": "Bot API, HTML links, chat_id required",
+     "proxy": "intl", "limit": 3800, "unit": "chars", "dialect": "telegram"},
+    {"kind": "whatsapp", "name": "WhatsApp（Cloud API）", "name_en": "WhatsApp (Cloud API)", "group": "intl",
+     "url": "https://graph.facebook.com/v21.0/<PHONE_NUMBER_ID>/messages?access_token=<TOKEN>&to=<PHONE>",
+     "note": "需 to 与 access_token；24 小时窗口内可发自由文本，否则需模板",
+     "note_en": "Needs to + access_token; free-form text only inside the 24h window (templates otherwise)",
+     "proxy": "intl", "limit": 3800, "unit": "chars", "dialect": "plain"},
+    {"kind": "line", "name": "LINE（Messaging API）", "name_en": "LINE (Messaging API)", "group": "intl",
+     "url": "https://api.line.me/v2/bot/message/push?to=<USER_OR_GROUP_ID>&token=<CHANNEL_TOKEN>",
+     "note": "需 to 与 token（频道访问令牌）", "note_en": "Needs to + token (channel access token)",
+     "proxy": "intl", "limit": 4500, "unit": "chars", "dialect": "plain"},
+    {"kind": "viber", "name": "Viber（REST Bot）", "name_en": "Viber (REST Bot API)", "group": "intl",
+     "url": "https://chatapi.viber.com/pa/send_message?token=<AUTH_TOKEN>&receiver=<USER_ID>",
+     "note": "需 token 与 receiver", "note_en": "Needs token + receiver",
+     "proxy": "intl", "limit": 3800, "unit": "chars", "dialect": "plain"},
+    {"kind": "signal", "name": "Signal（signal-cli-rest-api）", "name_en": "Signal (signal-cli-rest-api)", "group": "intl",
+     "url": "http://127.0.0.1:8080/v2/send?number=%2B15550001111&recipients=%2B16660002222",
+     "note": "自建桥接服务，需显式写 kind；recipients 逗号分隔", "note_en": "Self-hosted bridge, explicit kind; recipients comma-separated",
+     "proxy": "", "limit": 3800, "unit": "chars", "dialect": "plain"},
+    {"kind": "matrix", "name": "Matrix / Element", "name_en": "Matrix / Element", "group": "intl",
+     "url": "https://matrix.example.org/_matrix/client/v3/rooms/<ROOM_ID>/send/m.room.message?access_token=<TOKEN>",
+     "note": "自动生成 txnId，HTML 渲染，按 /_matrix/ 路径自动识别", "note_en": "Auto txnId, HTML formatting, detected by /_matrix/ path",
+     "proxy": "intl", "limit": 3800, "unit": "chars", "dialect": "telegram"},
+    {"kind": "teams", "name": "Microsoft Teams", "name_en": "Microsoft Teams", "group": "intl",
+     "url": "https://<env>.logic.azure.com/workflows/<ID>/triggers/manual/paths/invoke?...&sig=<SIG>",
+     "note": "Workflows 传入 Webhook（Adaptive Card）；旧版 webhook.office.com 自动改用 MessageCard",
+     "note_en": "Workflows incoming webhook (Adaptive Card); legacy webhook.office.com falls back to MessageCard",
+     "proxy": "intl", "limit": 16000, "unit": "chars", "dialect": "md"},
+    {"kind": "googlechat", "name": "Google Chat", "name_en": "Google Chat", "group": "intl",
+     "url": "https://chat.googleapis.com/v1/spaces/<SPACE>/messages?key=<KEY>&token=<TOKEN>",
+     "note": "卡片消息（HTML 文本），链接可点击", "note_en": "Card message with HTML text and clickable links",
+     "proxy": "intl", "limit": 3600, "unit": "chars", "dialect": "telegram"},
+    {"kind": "webex", "name": "Cisco Webex", "name_en": "Cisco Webex", "group": "intl",
+     "url": "https://webexapis.com/v1/messages?roomId=<ROOM_ID>&token=<BOT_TOKEN>",
+     "note": "需 roomId（或 toPersonEmail）与 token，Markdown", "note_en": "Needs roomId (or toPersonEmail) + token, Markdown",
+     "proxy": "intl", "limit": 3800, "unit": "chars", "dialect": "md"},
+    {"kind": "mattermost", "name": "Mattermost", "name_en": "Mattermost", "group": "intl",
+     "url": "https://mattermost.example.com/hooks/<HOOK_ID>",
+     "note": "Incoming Webhook，Markdown；自建域名需显式写 kind", "note_en": "Incoming webhook, Markdown; explicit kind for self-hosted hosts",
+     "proxy": "", "limit": 16000, "unit": "chars", "dialect": "md"},
+    {"kind": "rocketchat", "name": "Rocket.Chat", "name_en": "Rocket.Chat", "group": "intl",
+     "url": "https://rocket.example.com/hooks/<HOOK_ID>",
+     "note": "Incoming Webhook，Markdown；自建域名需显式写 kind", "note_en": "Incoming webhook, Markdown; explicit kind for self-hosted hosts",
+     "proxy": "", "limit": 16000, "unit": "chars", "dialect": "md"},
+    # --- self-hosted / personal push ----------------------------------------
+    {"kind": "ntfy", "name": "ntfy", "name_en": "ntfy", "group": "push",
+     "url": "https://ntfy.sh/<topic>",
+     "note": "纯文本 + Click 头跳转简报页", "note_en": "Plain text with Click header",
+     "proxy": "intl", "limit": 3500, "unit": "bytes", "dialect": "plain"},
+    {"kind": "pushover", "name": "Pushover", "name_en": "Pushover", "group": "push",
+     "url": "https://api.pushover.net/1/messages.json?token=<APP_TOKEN>&user=<USER_KEY>",
+     "note": "个人推送（iOS / Android / 桌面），900 字符", "note_en": "Personal push (iOS/Android/desktop), 900 chars",
+     "proxy": "intl", "limit": 900, "unit": "chars", "dialect": "plain"},
+    {"kind": "gotify", "name": "Gotify", "name_en": "Gotify", "group": "push",
+     "url": "https://gotify.example.com/message?token=<APP_TOKEN>",
+     "note": "自建推送服务，Markdown；需显式写 kind", "note_en": "Self-hosted push, Markdown; explicit kind",
+     "proxy": "", "limit": 16000, "unit": "chars", "dialect": "md"},
+    # --- generic ------------------------------------------------------------
+    {"kind": "json", "name": "通用 Webhook", "name_en": "Generic JSON webhook", "group": "generic",
+     "url": "https://example.com/hook",
+     "note": "POST JSON：source / version / title / text / date / generated_at",
+     "note_en": "POST JSON with source / version / title / text / date / generated_at",
+     "proxy": "", "limit": 20000, "unit": "chars", "dialect": "md"},
+]
+WEBHOOK_KINDS = tuple(c["kind"] for c in WEBHOOK_CHANNELS)
+WEBHOOK_KIND_LABELS = {c["kind"]: c["name_en"] for c in WEBHOOK_CHANNELS}
+_NOTIFY_GROUPS = (
+    ("cn", "国内群机器人与推送", "China group bots & push"),
+    ("intl", "海外 IM 与团队协作", "Overseas IM & team chat"),
+    ("push", "自建 / 个人推送服务", "Self-hosted & personal push"),
+    ("generic", "通用 Webhook", "Generic webhook"),
+)
 # Which proxy scope a channel follows under --proxy rules ("cn" / "intl" / all).
-_NOTIFY_PROXY_SCOPE = {
-    "wecom": "cn", "feishu": "cn", "dingtalk": "cn", "bark": "cn",
-    "slack": "intl", "discord": "intl", "telegram": "intl", "ntfy": "intl",
-}
+_NOTIFY_PROXY_SCOPE = {c["kind"]: c["proxy"] for c in WEBHOOK_CHANNELS if c.get("proxy")}
 # Conservative payload budgets per channel: (limit, "bytes" | "chars").
-_NOTIFY_LIMITS = {
-    "wecom": (3800, "bytes"),
-    "dingtalk": (16000, "chars"),
-    "feishu": (3800, "chars"),
-    "slack": (3800, "chars"),
-    "discord": (1900, "chars"),
-    "telegram": (3800, "chars"),
-    "ntfy": (3500, "bytes"),
-    "bark": (900, "chars"),
-    "json": (20000, "chars"),
-}
+_NOTIFY_LIMITS = {c["kind"]: (c["limit"], c["unit"]) for c in WEBHOOK_CHANNELS}
+_NOTIFY_DIALECT = {c["kind"]: c["dialect"] for c in WEBHOOK_CHANNELS}
 _NOTIFY_STATE_MAX_KEYS = 5000
-_NOTIFY_DIALECT = {
-    "wecom": "md", "dingtalk": "md", "discord": "md", "json": "md",
-    "slack": "slack", "telegram": "telegram", "feishu": "post",
-    "ntfy": "plain", "bark": "plain",
-}
+# Channel kinds are valid scopes too, e.g. --proxy "slack=direct,matrix=http://127.0.0.1:7890".
+_PROXY_SCOPES |= set(WEBHOOK_KINDS)
 
 
 def _mask_url(url: str) -> str:
@@ -6558,12 +6636,30 @@ def _mask_url(url: str) -> str:
         return "***"
 
 
-def detect_webhook_kind(url: str) -> str:
-    """Guess the webhook provider from the URL host; unknown hosts use generic JSON."""
+def _webhook_query(url: str) -> Dict[str, str]:
+    """Query parameters of a webhook URL as a plain dict (last value wins)."""
     try:
-        host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(str(url or "")).query, keep_blank_values=True)
     except ValueError:
-        host = ""
+        return {}
+    return {k: v[-1] for k, v in params.items() if v}
+
+
+def _webhook_strip_query(url: str, *names: str) -> str:
+    """Remove credential / target parameters from a URL (they move to headers or the body)."""
+    parts = urllib.parse.urlsplit(str(url or ""))
+    pairs = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if k not in names]
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(pairs), parts.fragment))
+
+
+def detect_webhook_kind(url: str) -> str:
+    """Guess the webhook provider from the URL host/path; unknown hosts use generic JSON."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+        host = (parts.hostname or "").lower()
+        path = parts.path or ""
+    except ValueError:
+        host, path = "", ""
     if host == "qyapi.weixin.qq.com":
         return "wecom"
     if host in ("open.feishu.cn", "open.larksuite.com"):
@@ -6580,7 +6676,49 @@ def detect_webhook_kind(url: str) -> str:
         return "ntfy"
     if host in ("api.day.app", "day.app"):
         return "bark"
+    if host == "graph.facebook.com" and "/messages" in path:
+        return "whatsapp"
+    if host == "api.line.me":
+        return "line"
+    if host == "chatapi.viber.com":
+        return "viber"
+    if "/_matrix/client" in path:
+        return "matrix"
+    if host.endswith(".logic.azure.com") or host.endswith(".webhook.office.com") or (
+            host == "outlook.office.com" and path.startswith("/webhook")):
+        return "teams"
+    if host == "chat.googleapis.com":
+        return "googlechat"
+    if host == "webexapis.com":
+        return "webex"
+    if host == "api.pushover.net":
+        return "pushover"
     return "json"
+
+
+def _validate_webhook_params(kind: str, url: str) -> None:
+    """Fail early with a helpful message when a channel URL misses its required parameters."""
+    q = _webhook_query(url)
+    path = urllib.parse.urlsplit(url).path or ""
+    token = q.get("token") or q.get("access_token")
+    if kind == "telegram" and not q.get("chat_id"):
+        raise ValueError("telegram webhook URL must include chat_id=<id> in the query string")
+    if kind == "whatsapp" and not (q.get("to") and token):
+        raise ValueError("whatsapp webhook URL must include to=<phone> and access_token=<token> in the query string")
+    if kind == "line" and not (q.get("to") and token):
+        raise ValueError("line webhook URL must include to=<user/group id> and token=<channel access token> in the query string")
+    if kind == "viber" and not (q.get("receiver") and (q.get("token") or q.get("auth_token"))):
+        raise ValueError("viber webhook URL must include receiver=<user id> and token=<auth token> in the query string")
+    if kind == "signal" and not (q.get("number") and q.get("recipients")):
+        raise ValueError("signal webhook URL must include number=<sender> and recipients=<phone[,phone]> in the query string")
+    if kind == "matrix" and not ("/_matrix/" in path and "/rooms/" in path and token):
+        raise ValueError("matrix webhook URL must look like https://<homeserver>/_matrix/client/v3/rooms/<roomId>/send/m.room.message?access_token=<token>")
+    if kind == "webex" and not (token and any(q.get(k) for k in ("roomId", "toPersonEmail", "toPersonId"))):
+        raise ValueError("webex webhook URL must include roomId=<id> (or toPersonEmail=) and token=<bot token> in the query string")
+    if kind == "pushover" and not (q.get("token") and q.get("user")):
+        raise ValueError("pushover webhook URL must include token=<app token> and user=<user key> in the query string")
+    if kind == "gotify" and not q.get("token"):
+        raise ValueError("gotify webhook URL must include token=<app token> in the query string")
 
 
 def _parse_webhook_entry(line: Any) -> Optional[Tuple[str, str]]:
@@ -6600,8 +6738,7 @@ def _parse_webhook_entry(line: Any) -> Optional[Tuple[str, str]]:
     if kind and kind not in WEBHOOK_KINDS:
         raise ValueError(f"unknown webhook kind '{kind}' (choose from: {', '.join(WEBHOOK_KINDS)})")
     kind = kind or detect_webhook_kind(url)
-    if kind == "telegram" and "chat_id=" not in urllib.parse.urlsplit(url).query:
-        raise ValueError("telegram webhook URL must include chat_id=<id> in the query string")
+    _validate_webhook_params(kind, url)
     return kind, url
 
 
@@ -6671,9 +6808,11 @@ def resolve_webhooks(webhooks: Any = None, file_path: Optional[str] = None,
 
 
 def _notify_proxy(kind: str) -> Optional[str]:
-    """Proxy for a webhook channel: its group rule (cn/intl), else the 'all' rule."""
+    """Proxy for a webhook channel: per-kind rule > its group rule (cn/intl) > the 'all' rule."""
     if not _PROXY_RULES:
         return None
+    if kind in _PROXY_RULES:
+        return _PROXY_RULES[kind]
     scope = _NOTIFY_PROXY_SCOPE.get(kind)
     if scope and scope in _PROXY_RULES:
         return _PROXY_RULES[scope]
@@ -6681,9 +6820,11 @@ def _notify_proxy(kind: str) -> Optional[str]:
 
 
 def _post_webhook(url: str, payload: Optional[Dict[str, Any]] = None, *,
-                  headers: Optional[Dict[str, str]] = None, raw_body: Optional[bytes] = None,
-                  proxy: Optional[str] = None, timeout: float = 10.0) -> Tuple[int, str]:
-    """POST one webhook request. Returns (http_status, response_text); never logs the URL."""
+                  method: str = "POST", headers: Optional[Dict[str, str]] = None,
+                  raw_body: Optional[bytes] = None, proxy: Optional[str] = None,
+                  timeout: float = 10.0) -> Tuple[int, str]:
+    """Send one webhook request (POST, or PUT for Matrix). Returns (http_status, response_text);
+    never logs the URL."""
     hdrs = {"User-Agent": UA}
     if headers:
         hdrs.update({k: v for k, v in headers.items() if v is not None})
@@ -6691,7 +6832,7 @@ def _post_webhook(url: str, payload: Optional[Dict[str, Any]] = None, *,
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         hdrs.setdefault("Content-Type", "application/json; charset=utf-8")
-    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method or "POST")
     ctx = ssl.create_default_context()
     if proxy:
         handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
@@ -6721,8 +6862,14 @@ def _webhook_outcome(kind: str, status: int, text: str) -> Tuple[bool, Optional[
     if not (200 <= status < 300):
         detail = ""
         if isinstance(body, dict):
-            detail = str(body.get("errmsg") or body.get("msg") or body.get("description")
-                         or body.get("message") or "")
+            err = body.get("error")
+            if isinstance(err, dict):
+                detail = str(err.get("message") or err.get("code") or "")
+            elif isinstance(err, str) and err:
+                detail = err
+            if not detail:
+                detail = str(body.get("errmsg") or body.get("msg") or body.get("description")
+                             or body.get("message") or body.get("errors") or "")
         elif raw:
             detail = raw
         detail = re.sub(r"https?://\S+", "[url]", detail).replace("\n", " ")[:120]
@@ -6742,6 +6889,25 @@ def _webhook_outcome(kind: str, status: int, text: str) -> Tuple[bool, Optional[
             code = body.get("code")
             if code not in (None, 200):
                 return False, f"code {code}: {str(body.get('message') or '')[:120]}"
+        elif kind == "viber":
+            code = body.get("status")
+            if code not in (None, 0):
+                return False, f"status {code}: {str(body.get('status_message') or '')[:120]}"
+        elif kind == "pushover":
+            if body.get("status") == 0:
+                errs = body.get("errors") or []
+                detail = "; ".join(str(x) for x in errs) if isinstance(errs, list) else str(errs)
+                return False, f"pushover error: {detail[:120]}"
+        elif kind in ("whatsapp", "googlechat", "webex", "line"):
+            err = body.get("error")
+            if isinstance(err, dict):
+                return False, f"error {err.get('code', '')}: {str(err.get('message') or '')[:120]}".strip()
+            if isinstance(err, str) and err:
+                return False, f"error: {err[:120]}"
+        elif kind == "matrix" and body.get("errcode"):
+            return False, f"{body.get('errcode')}: {str(body.get('error') or '')[:120]}"
+        elif kind in ("gotify", "signal") and body.get("error"):
+            return False, f"error: {str(body.get('error'))[:120]}"
     return True, None
 
 
@@ -7057,35 +7223,125 @@ def build_notify_message(data: Dict[str, Any], *, lang: Any = None, only: str = 
 
 def _build_webhook_request(kind: str, url: str, msg: Dict[str, Any], text: str,
                            sections: Optional[List[Dict[str, Any]]] = None, dropped: int = 0
-                           ) -> Tuple[str, Optional[Dict[str, Any]], Optional[Dict[str, str]], Optional[bytes]]:
-    """Return (post_url, json_payload, headers, raw_body) for one channel."""
+                           ) -> Tuple[str, str, Optional[Dict[str, Any]], Optional[Dict[str, str]], Optional[bytes]]:
+    """Return (method, post_url, json_payload, headers, raw_body) for one channel.
+
+    Credentials and target ids given as query parameters are moved into headers or the
+    JSON/form body where the provider expects them; the URL keeps only what it needs.
+    """
     title = str(msg.get("title") or "social-hot")[:120]
     page_url = str(msg.get("page_url") or "")
+    q = _webhook_query(url)
     if kind == "wecom":
-        return url, {"msgtype": "markdown", "markdown": {"content": text}}, None, None
+        return "POST", url, {"msgtype": "markdown", "markdown": {"content": text}}, None, None
     if kind == "feishu":
         if sections is None:
             sections = msg.get("sections") or []
-        return url, _feishu_post(msg, sections, dropped), None, None
+        return "POST", url, _feishu_post(msg, sections, dropped), None, None
     if kind == "dingtalk":
-        return url, {"msgtype": "markdown", "markdown": {"title": title, "text": text}}, None, None
+        return "POST", url, {"msgtype": "markdown", "markdown": {"title": title, "text": text}}, None, None
     if kind == "slack":
-        return url, {"text": text}, None, None
+        return "POST", url, {"text": text}, None, None
     if kind == "discord":
-        return url, {"content": text, "allowed_mentions": {"parse": []}}, None, None
+        return "POST", url, {"content": text, "allowed_mentions": {"parse": []}}, None, None
     if kind == "telegram":
-        return url, {"text": text, "parse_mode": "HTML", "disable_web_page_preview": True}, None, None
+        return "POST", url, {"text": text, "parse_mode": "HTML", "disable_web_page_preview": True}, None, None
     if kind == "ntfy":
         headers = {"Content-Type": "text/plain; charset=utf-8"}
         if page_url:
             headers["Click"] = page_url
-        return url, None, headers, text.encode("utf-8")
+        return "POST", url, None, headers, text.encode("utf-8")
     if kind == "bark":
         payload: Dict[str, Any] = {"title": title, "body": text, "group": "social-hot"}
         if page_url:
             payload["url"] = page_url
-        return url, payload, None, None
-    return url, {
+        return "POST", url, payload, None, None
+    if kind == "whatsapp":
+        token = q.get("access_token") or q.get("token") or ""
+        payload = {"messaging_product": "whatsapp", "recipient_type": "individual",
+                   "to": q.get("to") or "", "type": "text",
+                   "text": {"preview_url": False, "body": text}}
+        return ("POST", _webhook_strip_query(url, "access_token", "token", "to"), payload,
+                {"Authorization": f"Bearer {token}"}, None)
+    if kind == "line":
+        token = q.get("token") or q.get("access_token") or ""
+        payload = {"to": q.get("to") or "", "messages": [{"type": "text", "text": text}]}
+        return ("POST", _webhook_strip_query(url, "token", "access_token", "to"), payload,
+                {"Authorization": f"Bearer {token}"}, None)
+    if kind == "viber":
+        token = q.get("token") or q.get("auth_token") or ""
+        payload = {"receiver": q.get("receiver") or "", "min_api_version": 1,
+                   "type": "text", "text": text}
+        return ("POST", _webhook_strip_query(url, "token", "auth_token", "receiver"), payload,
+                {"X-Viber-Auth-Token": token}, None)
+    if kind == "signal":
+        recipients = [r.strip() for r in (q.get("recipients") or "").split(",") if r.strip()]
+        payload = {"message": text, "number": q.get("number") or "", "recipients": recipients}
+        return "POST", _webhook_strip_query(url, "number", "recipients"), payload, None, None
+    if kind == "matrix":
+        token = q.get("access_token") or q.get("token") or ""
+        txn = f"socialhot{int(time.time() * 1000)}{random.randint(1000, 9999)}"
+        parts = urllib.parse.urlsplit(_webhook_strip_query(url, "access_token", "token"))
+        path = parts.path.rstrip("/")
+        if path.endswith("/m.room.message"):
+            new_path = f"{path}/{txn}"
+        elif path.endswith("/send"):
+            new_path = f"{path}/m.room.message/{txn}"
+        else:
+            new_path = f"{path}/{txn}"
+        post_url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, ""))
+        html_body = text.strip().replace("\n", "<br/>")
+        plain_body = _render_notify_blocks(msg, sections or msg.get("sections") or [],
+                                           "plain", dropped=dropped).strip()
+        payload = {"msgtype": "m.text", "body": plain_body,
+                   "format": "org.matrix.custom.html", "formatted_body": html_body}
+        return "PUT", post_url, payload, {"Authorization": f"Bearer {token}"}, None
+    if kind == "teams":
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        legacy = host.endswith(".webhook.office.com") or host == "outlook.office.com" or "webhookb2" in url
+        if legacy:
+            payload = {"@type": "MessageCard", "@context": "https://schema.org/extensions",
+                       "summary": title, "themeColor": "2F6FED", "title": title, "text": text}
+        else:
+            payload = {"type": "message", "attachments": [{
+                "contentType": "application/vnd.microsoft.card.adaptive",
+                "contentUrl": None,
+                "content": {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                            "type": "AdaptiveCard", "version": "1.4",
+                            "body": [{"type": "TextBlock", "text": text, "wrap": True}]},
+            }]}
+        return "POST", url, payload, None, None
+    if kind == "googlechat":
+        html_body = text.strip().replace("\n", "<br>")
+        payload = {"cardsV2": [{"cardId": "social-hot", "card": {
+            "header": {"title": title},
+            "sections": [{"widgets": [{"textParagraph": {"text": html_body}}]}],
+        }}]}
+        return "POST", url, payload, None, None
+    if kind == "webex":
+        token = q.get("token") or q.get("access_token") or ""
+        payload = {"markdown": text}
+        for key in ("roomId", "toPersonEmail", "toPersonId"):
+            if q.get(key):
+                payload[key] = q[key]
+        return ("POST", _webhook_strip_query(url, "token", "access_token"), payload,
+                {"Authorization": f"Bearer {token}"}, None)
+    if kind == "mattermost":
+        return "POST", url, {"text": text}, None, None
+    if kind == "rocketchat":
+        return "POST", url, {"text": text, "alias": "social-hot"}, None, None
+    if kind == "pushover":
+        form = {"token": q.get("token") or "", "user": q.get("user") or "",
+                "title": title, "message": text}
+        if page_url:
+            form["url"] = page_url
+            form["url_title"] = "Open brief" if msg.get("lang") == "en" else "查看完整简报"
+        raw = urllib.parse.urlencode(form).encode("utf-8")
+        return ("POST", _webhook_strip_query(url, "token", "user"), None,
+                {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}, raw)
+    if kind == "gotify":
+        return "POST", url, {"title": title, "message": text, "priority": 5}, None, None
+    return "POST", url, {
         "source": "social-hot", "version": __version__, "title": title,
         "text": text, "date": msg.get("date") or "", "generated_at": now_iso(),
     }, None, None
@@ -7148,8 +7404,10 @@ def notify_deliver(data: Dict[str, Any], *, lang: Any = None, webhooks: Optional
         if targets:
             previews = []
             for t in targets:
-                previews.append({"kind": t["kind"], "target": t["target"],
-                                 "text": render_webhook_text(msg, t["kind"])})
+                text = render_webhook_text(msg, t["kind"])
+                if t["kind"] in ("matrix", "googlechat"):
+                    text = _html_to_preview(text)
+                previews.append({"kind": t["kind"], "target": t["target"], "text": text})
             result["previews"] = previews
             result["message"] = previews[0]["text"]
         else:
@@ -7168,10 +7426,10 @@ def notify_deliver(data: Dict[str, Any], *, lang: Any = None, webhooks: Optional
         entry: Dict[str, Any] = {"kind": kind, "target": t["target"], "ok": False,
                                  "error": None, "error_code": None, "latency_ms": None}
         try:
-            post_url, payload, headers, raw_body = _build_webhook_request(
+            method, post_url, payload, headers, raw_body = _build_webhook_request(
                 kind, t["url"], msg, text, sections, dropped)
-            status, body = _post_webhook(post_url, payload, headers=headers, raw_body=raw_body,
-                                         proxy=_notify_proxy(kind), timeout=timeout)
+            status, body = _post_webhook(post_url, payload, method=method, headers=headers,
+                                         raw_body=raw_body, proxy=_notify_proxy(kind), timeout=timeout)
             ok, err = _webhook_outcome(kind, status, body)
             entry["http_status"] = status
             entry["ok"] = ok
@@ -7212,6 +7470,66 @@ def notify_deliver(data: Dict[str, Any], *, lang: Any = None, webhooks: Optional
             result["state_error"] = str(exc)
     result["status"] = "sent" if sent == len(result["targets"]) else ("partial" if sent else "failed")
     return result
+
+
+def notify_channels_payload() -> Dict[str, Any]:
+    """Machine-readable channel catalog for `notify --channels --format json`."""
+    return {
+        "version": __version__,
+        "groups": [{"key": k, "name": zh, "name_en": en} for k, zh, en in _NOTIFY_GROUPS],
+        "channels": [{
+            "kind": c["kind"], "name": c["name"], "name_en": c["name_en"], "group": c["group"],
+            "url": c["url"], "note": c["note"], "note_en": c["note_en"],
+            "proxy": c.get("proxy") or "direct", "limit": c["limit"], "unit": c["unit"],
+        } for c in WEBHOOK_CHANNELS],
+    }
+
+
+def _html_to_preview(text: str) -> str:
+    """Human-readable preview for HTML-formatted channels (Matrix, Google Chat)."""
+    out = re.sub(r"<br\s*/?>", "\n", str(text or ""))
+    out = re.sub(r'<a href="([^"]*)">(.*?)</a>',
+                 lambda m: f"{m.group(2)} ({html_lib.unescape(m.group(1))})", out)
+    out = re.sub(r"</?[bi]>", "", out)
+    return html_lib.unescape(out)
+
+
+def render_notify_channels_md(lang: Any = None) -> str:
+    en = _lang_full(lang) == "en"
+    lines = ["# Webhook push channels" if en else "# 推送通道一览", ""]
+    lines.append(
+        "Use `--webhook \"kind | URL\"` (repeatable) or one `kind | URL` line per webhook in "
+        "`--webhook-file`. The kind is auto-detected for the listed domains; self-hosted "
+        "services with unknown hosts need the explicit `kind |` prefix." if en else
+        "用法：`--webhook \"kind | URL\"`（可重复），或在 `--webhook-file` 里每行写一条 "
+        "`kind | URL`（`#` 开头为注释）。下表域名可自动识别 kind；自建服务或未知域名请在 URL 前显式写 `kind |`。")
+    lines.append("")
+    for gkey, gzh, gen in _NOTIFY_GROUPS:
+        rows = [c for c in WEBHOOK_CHANNELS if c["group"] == gkey]
+        if not rows:
+            continue
+        lines.append(f"## {gen if en else gzh}")
+        lines.append("")
+        lines.append("| kind | channel | URL format | notes |" if en else "| kind | 通道 | URL 写法 | 说明 |")
+        lines.append("|---|---|---|---|")
+        for c in rows:
+            name = c["name_en"] if en else c["name"]
+            note = c["note_en"] if en else c["note"]
+            lines.append(f"| `{c['kind']}` | {name} | `{c['url']}` | {note} |")
+        lines.append("")
+    lines.append(
+        "Proxy: with `--proxy auto`, channels marked intl (Slack, Discord, Telegram, WhatsApp, LINE, "
+        "Viber, Matrix, Teams, Google Chat, Webex, ntfy, Pushover) use the detected proxy and cn ones "
+        "(WeCom, Feishu, DingTalk, Bark) stay direct; override per channel with e.g. "
+        "`--proxy slack=direct,matrix=http://127.0.0.1:7890`." if en else
+        "代理：`--proxy auto` 时海外通道（Slack、Discord、Telegram、WhatsApp、LINE、Viber、Matrix、Teams、"
+        "Google Chat、Webex、ntfy、Pushover）走探测到的代理，国内通道（企业微信、飞书、钉钉、Bark）直连；"
+        "可用 `--proxy 通道=URL` 单独覆盖，例如 `--proxy slack=direct,matrix=http://127.0.0.1:7890`。")
+    lines.append(
+        "Secrets: every URL is treated as a secret and only shown as `scheme://host/***` in output. "
+        "Preview first with `--dry-run`." if en else
+        "安全：Webhook 地址视为密钥，输出中只显示 `scheme://host/***`；建议先 `--dry-run` 预览消息。")
+    return "\n".join(lines).strip() + "\n"
 
 
 def render_notify_md(result: Dict[str, Any]) -> str:
@@ -7377,8 +7695,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_brief.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
 
     p_notify = sub.add_parser("notify", help="Push the brief / watchlist hits / alerts to webhook channels "
-                                               "(WeCom, Feishu, DingTalk, Slack, Discord, Telegram, ntfy, Bark, JSON)")
-    p_notify.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
+                                               "(WeCom, Feishu, DingTalk, Slack, Discord, Telegram, WhatsApp, LINE, "
+                                               "Viber, Signal, Matrix, Teams, Google Chat, Webex, Mattermost, "
+                                               "Rocket.Chat, ntfy, Pushover, Gotify, Bark, generic JSON)")
+    p_notify.add_argument("--dir", default="", help="Snapshot directory written by fetch --save-dir")
+    p_notify.add_argument("--channels", action="store_true",
+                          help="List all supported webhook channels (kind, URL format, notes) and exit")
     p_notify.add_argument("--date", default="", help="Snapshot date YYYY-MM-DD (default: latest available)")
     p_notify.add_argument("--platform", default="all", help="Platform slug, or 'all'")
     p_notify.add_argument("--top", type=int, default=5, help="Items per platform / list when building the brief data")
@@ -7618,6 +7940,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.cmd == "notify":
+        if args.channels:
+            if args.format == "json":
+                print(json.dumps(notify_channels_payload(), ensure_ascii=False, indent=2))
+            else:
+                sys.stdout.write(render_notify_channels_md(args.lang))
+            return 0
+        if not args.dir:
+            print("notify: --dir is required (or use --channels to list supported webhook channels)",
+                  file=sys.stderr)
+            return 2
         target = args.platform.strip().lower()
         if target == "all":
             slugs = None

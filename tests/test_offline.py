@@ -2520,13 +2520,14 @@ class NotifyTests(_SnapshotFactoryMixin, unittest.TestCase):
         for kind, url in kinds.items():
             text = hot.render_webhook_text(msg, kind)
             reqs[kind] = hot._build_webhook_request(kind, url, msg, text)
-        wecom = reqs["wecom"][1]
+        self.assertTrue(all(r[0] == "POST" for r in reqs.values()))
+        wecom = reqs["wecom"][2]
         self.assertEqual(wecom["msgtype"], "markdown")
         self.assertIn("## 每日热点简报", wecom["markdown"]["content"])
         self.assertIn("[AI 新突破发布](https://example.com/1)", wecom["markdown"]["content"])
         self.assertIn("### 重点关注", wecom["markdown"]["content"])
 
-        feishu = reqs["feishu"][1]
+        feishu = reqs["feishu"][2]
         self.assertEqual(feishu["msg_type"], "post")
         post = feishu["content"]["post"]["zh_cn"]
         self.assertIn("每日热点简报", post["title"])
@@ -2535,36 +2536,36 @@ class NotifyTests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertEqual(links[0]["href"], "https://example.com/1")
         self.assertEqual(links[0]["text"], "AI 新突破发布")
 
-        ding = reqs["dingtalk"][1]
+        ding = reqs["dingtalk"][2]
         self.assertEqual(ding["msgtype"], "markdown")
         self.assertIn("每日热点简报", ding["markdown"]["title"])
         self.assertIn("重点关注", ding["markdown"]["text"])
 
-        slack_text = reqs["slack"][1]["text"]
+        slack_text = reqs["slack"][2]["text"]
         self.assertIn("*每日热点简报", slack_text)
         self.assertIn("<https://example.com/1|AI 新突破发布>", slack_text)
 
-        discord = reqs["discord"][1]
+        discord = reqs["discord"][2]
         self.assertEqual(discord["allowed_mentions"], {"parse": []})
         self.assertIn("[AI 新突破发布](https://example.com/1)", discord["content"])
 
-        tg = reqs["telegram"][1]
+        tg = reqs["telegram"][2]
         self.assertEqual(tg["parse_mode"], "HTML")
         self.assertIn('<a href="https://example.com/1">AI 新突破发布</a>', tg["text"])
         self.assertTrue(tg["disable_web_page_preview"])
 
-        ntfy_url, ntfy_payload, ntfy_headers, ntfy_body = reqs["ntfy"]
+        ntfy_method, ntfy_url, ntfy_payload, ntfy_headers, ntfy_body = reqs["ntfy"]
         self.assertIsNone(ntfy_payload)
         self.assertIn("text/plain", ntfy_headers["Content-Type"])
         self.assertEqual(ntfy_headers["Click"], "https://example.com/brief")
         self.assertIn("AI 新突破发布".encode("utf-8"), ntfy_body)
 
-        bark = reqs["bark"][1]
+        bark = reqs["bark"][2]
         self.assertEqual(bark["url"], "https://example.com/brief")
         self.assertIn("AI 新突破发布", bark["body"])
         self.assertEqual(bark["group"], "social-hot")
 
-        generic = reqs["json"][1]
+        generic = reqs["json"][2]
         self.assertEqual(generic["source"], "social-hot")
         self.assertEqual(generic["version"], hot.__version__)
         self.assertIn("每日热点简报", generic["text"])
@@ -2572,8 +2573,223 @@ class NotifyTests(_SnapshotFactoryMixin, unittest.TestCase):
         # English Feishu posts use the en_us locale key
         en_msg = hot.build_notify_message(self._data(watch="AI", lang="en"), lang="en")
         en_post = hot._build_webhook_request("feishu", kinds["feishu"], en_msg,
-                                             hot.render_webhook_text(en_msg, "feishu"))[1]
+                                             hot.render_webhook_text(en_msg, "feishu"))[2]
         self.assertIn("en_us", en_post["content"]["post"])
+
+    def test_overseas_im_payloads(self):
+        data = self._data(watch="AI")
+        msg = hot.build_notify_message(data, lang="zh", page_url="https://example.com/brief")
+        urls = {
+            "whatsapp": "https://graph.facebook.com/v21.0/123/messages?access_token=WA_TOKEN&to=8613800000000",
+            "line": "https://api.line.me/v2/bot/message/push?to=U123&token=LINE_TOKEN",
+            "viber": "https://chatapi.viber.com/pa/send_message?token=VIBER_TOKEN&receiver=abc",
+            "signal": "http://127.0.0.1:8080/v2/send?number=%2B15550001111&recipients=%2B16660002222,%2B17770003333",
+            "matrix": "https://matrix.example.org/_matrix/client/v3/rooms/!room%3Aexample.org/send/m.room.message?access_token=MATRIX_TOKEN",
+            "teams": "https://prod-00.westus.logic.azure.com/workflows/abc/triggers/manual/paths/invoke?api-version=2016-06-01&sig=SIG",
+            "googlechat": "https://chat.googleapis.com/v1/spaces/AAAA/messages?key=K&token=T",
+            "webex": "https://webexapis.com/v1/messages?roomId=ROOM123&token=WEBEX_TOKEN",
+            "mattermost": "https://mattermost.example.com/hooks/HOOK1",
+            "rocketchat": "https://rocket.example.com/hooks/HOOK2",
+            "pushover": "https://api.pushover.net/1/messages.json?token=APP_TOKEN&user=USER_KEY",
+            "gotify": "https://gotify.example.com/message?token=GOTIFY_TOKEN",
+        }
+        reqs = {}
+        for kind, url in urls.items():
+            reqs[kind] = hot._build_webhook_request(kind, url, msg, hot.render_webhook_text(msg, kind))
+        legacy_teams = hot._build_webhook_request(
+            "teams", "https://corp.webhook.office.com/webhookb2/abc@def/IncomingWebhook/xyz/123",
+            msg, hot.render_webhook_text(msg, "teams"))
+
+        # WhatsApp Cloud API: token -> header, to -> body, URL stripped
+        method, post_url, payload, headers, raw = reqs["whatsapp"]
+        self.assertEqual(method, "POST")
+        self.assertNotIn("WA_TOKEN", post_url)
+        self.assertNotIn("to=", post_url)
+        self.assertEqual(headers["Authorization"], "Bearer WA_TOKEN")
+        self.assertEqual(payload["messaging_product"], "whatsapp")
+        self.assertEqual(payload["to"], "8613800000000")
+        self.assertEqual(payload["type"], "text")
+        self.assertIn("AI 新突破发布", payload["text"]["body"])
+        self.assertFalse(payload["text"]["preview_url"])
+
+        # LINE push
+        method, post_url, payload, headers, raw = reqs["line"]
+        self.assertNotIn("LINE_TOKEN", post_url)
+        self.assertNotIn("to=", post_url)
+        self.assertEqual(headers["Authorization"], "Bearer LINE_TOKEN")
+        self.assertEqual(payload["to"], "U123")
+        self.assertEqual(payload["messages"][0]["type"], "text")
+        self.assertIn("AI 新突破发布", payload["messages"][0]["text"])
+
+        # Viber REST bot
+        method, post_url, payload, headers, raw = reqs["viber"]
+        self.assertNotIn("VIBER_TOKEN", post_url)
+        self.assertEqual(headers["X-Viber-Auth-Token"], "VIBER_TOKEN")
+        self.assertEqual(payload["receiver"], "abc")
+        self.assertEqual(payload["type"], "text")
+        self.assertIn("AI 新突破发布", payload["text"])
+
+        # Signal (signal-cli-rest-api): number + comma separated recipients
+        method, post_url, payload, headers, raw = reqs["signal"]
+        self.assertNotIn("number=", post_url)
+        self.assertEqual(payload["number"], "+15550001111")
+        self.assertEqual(payload["recipients"], ["+16660002222", "+17770003333"])
+        self.assertIn("AI 新突破发布", payload["message"])
+
+        # Matrix: PUT with a fresh txnId, token in header, HTML formatted body
+        method, post_url, payload, headers, raw = reqs["matrix"]
+        self.assertEqual(method, "PUT")
+        self.assertRegex(post_url, r"/rooms/!room%3Aexample\.org/send/m\.room\.message/socialhot\d+\d{4}$")
+        self.assertNotIn("MATRIX_TOKEN", post_url)
+        self.assertEqual(headers["Authorization"], "Bearer MATRIX_TOKEN")
+        self.assertEqual(payload["msgtype"], "m.text")
+        self.assertIn("AI 新突破发布", payload["body"])
+        self.assertIn('<a href="https://example.com/1">AI 新突破发布</a>', payload["formatted_body"])
+        self.assertIn("<br/>", payload["formatted_body"])
+        second = hot._build_webhook_request("matrix", urls["matrix"], msg, hot.render_webhook_text(msg, "matrix"))
+        self.assertNotEqual(second[1], post_url)
+
+        # Microsoft Teams: Workflows Adaptive Card vs legacy MessageCard
+        payload = reqs["teams"][2]
+        self.assertEqual(payload["type"], "message")
+        att = payload["attachments"][0]
+        self.assertEqual(att["contentType"], "application/vnd.microsoft.card.adaptive")
+        card_text = att["content"]["body"][0]["text"]
+        self.assertIn("每日热点简报", card_text)
+        self.assertIn("[AI 新突破发布](https://example.com/1)", card_text)
+        self.assertTrue(att["content"]["body"][0]["wrap"])
+        self.assertEqual(legacy_teams[2]["@type"], "MessageCard")
+        self.assertIn("每日热点简报", legacy_teams[2]["text"])
+
+        # Google Chat card with HTML text
+        payload = reqs["googlechat"][2]
+        card = payload["cardsV2"][0]["card"]
+        self.assertIn("每日热点简报", card["header"]["title"])
+        chat_html = card["sections"][0]["widgets"][0]["textParagraph"]["text"]
+        self.assertIn('<a href="https://example.com/1">AI 新突破发布</a>', chat_html)
+        self.assertIn("<br>", chat_html)
+
+        # Webex markdown message
+        method, post_url, payload, headers, raw = reqs["webex"]
+        self.assertNotIn("WEBEX_TOKEN", post_url)
+        self.assertEqual(headers["Authorization"], "Bearer WEBEX_TOKEN")
+        self.assertEqual(payload["roomId"], "ROOM123")
+        self.assertIn("**B站 #1**", payload["markdown"])
+
+        # Mattermost / Rocket.Chat incoming webhooks
+        self.assertIn("每日热点简报", reqs["mattermost"][2]["text"])
+        self.assertEqual(reqs["rocketchat"][2]["alias"], "social-hot")
+        self.assertIn("每日热点简报", reqs["rocketchat"][2]["text"])
+
+        # Pushover: form-encoded body, token/user moved out of the URL
+        method, post_url, payload, headers, raw = reqs["pushover"]
+        self.assertIsNone(payload)
+        self.assertNotIn("APP_TOKEN", post_url)
+        self.assertNotIn("user=", post_url)
+        self.assertIn("x-www-form-urlencoded", headers["Content-Type"])
+        from urllib.parse import parse_qs
+        form = parse_qs(raw.decode("utf-8"))
+        self.assertEqual(form["token"], ["APP_TOKEN"])
+        self.assertEqual(form["user"], ["USER_KEY"])
+        self.assertEqual(form["url"], ["https://example.com/brief"])
+        self.assertIn("AI 新突破发布", form["message"][0])
+
+        # Gotify: token stays in the query, Markdown message
+        method, post_url, payload, headers, raw = reqs["gotify"]
+        self.assertIn("token=GOTIFY_TOKEN", post_url)
+        self.assertEqual(payload["title"], "每日热点简报 · 2026-12-23")
+        self.assertEqual(payload["priority"], 5)
+        self.assertIn("每日热点简报", payload["message"])
+
+    def test_channel_catalog_and_validation(self):
+        self.assertEqual(len(hot.WEBHOOK_CHANNELS), 21)
+        self.assertEqual(len(hot.WEBHOOK_KINDS), 21)
+        for kind in ("whatsapp", "line", "viber", "signal", "matrix", "teams", "googlechat",
+                     "webex", "mattermost", "rocketchat", "pushover", "gotify"):
+            self.assertIn(kind, hot.WEBHOOK_KINDS)
+        # detection for the new overseas channels
+        cases = {
+            "https://graph.facebook.com/v21.0/123/messages?access_token=T&to=1": "whatsapp",
+            "https://api.line.me/v2/bot/message/push?to=U1&token=T": "line",
+            "https://chatapi.viber.com/pa/send_message?token=T&receiver=1": "viber",
+            "https://matrix.example.org/_matrix/client/v3/rooms/!r:ex/send/m.room.message?access_token=T": "matrix",
+            "https://prod-00.westus.logic.azure.com/workflows/x/triggers/manual/paths/invoke?sig=1": "teams",
+            "https://corp.webhook.office.com/webhookb2/x/IncomingWebhook/y/z": "teams",
+            "https://chat.googleapis.com/v1/spaces/S/messages?key=K&token=T": "googlechat",
+            "https://webexapis.com/v1/messages?roomId=R&token=T": "webex",
+            "https://api.pushover.net/1/messages.json?token=T&user=U": "pushover",
+        }
+        for url, kind in cases.items():
+            self.assertEqual(hot.detect_webhook_kind(url), kind, url)
+        # explicit kind required for self-hosted services with unknown hosts
+        self.assertEqual(hot._parse_webhook_entry("mattermost | https://chat.example.com/hooks/abc"),
+                         ("mattermost", "https://chat.example.com/hooks/abc"))
+        self.assertEqual(hot._parse_webhook_entry("signal | http://127.0.0.1:8080/v2/send?number=%2B1&recipients=%2B2")[0], "signal")
+        bad_specs = [
+            "whatsapp | https://graph.facebook.com/v21.0/123/messages?to=1",              # no token
+            "whatsapp | https://graph.facebook.com/v21.0/123/messages?access_token=T",     # no to
+            "line | https://api.line.me/v2/bot/message/push?to=U1",                        # no token
+            "viber | https://chatapi.viber.com/pa/send_message?token=T",                   # no receiver
+            "signal | http://127.0.0.1:8080/v2/send?number=%2B1",                          # no recipients
+            "matrix | https://matrix.example.org/_matrix/client/v3/rooms/!r/send/m.room.message",  # no token
+            "matrix | https://matrix.example.org/send?access_token=T",                     # not a room send URL
+            "webex | https://webexapis.com/v1/messages?token=T",                           # no roomId
+            "pushover | https://api.pushover.net/1/messages.json?token=T",                 # no user
+            "gotify | https://gotify.example.com/message",                                 # no token
+        ]
+        for spec in bad_specs:
+            with self.assertRaises(ValueError, msg=spec):
+                hot._parse_webhook_entry(spec)
+        # `notify --channels` lists every channel in both languages and as JSON
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["notify", "--channels"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("海外 IM 与团队协作", out)
+        for kind in hot.WEBHOOK_KINDS:
+            self.assertIn(f"`{kind}`", out)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["notify", "--channels", "--format", "json"])
+        self.assertEqual(rc, 0)
+        catalog = json.loads(buf.getvalue())
+        self.assertEqual([c["kind"] for c in catalog["channels"]], list(hot.WEBHOOK_KINDS))
+        self.assertEqual(catalog["version"], hot.__version__)
+        for row in catalog["channels"]:
+            self.assertTrue(row["url"].startswith("http"))
+            self.assertIn(row["group"], ("cn", "intl", "push", "generic"))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hot.main(["notify", "--channels", "--lang", "en"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Overseas IM & team chat", buf.getvalue())
+        self.assertIn("WhatsApp", buf.getvalue())
+        # missing --dir is a clear error (unless --channels is used)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = hot.main(["notify", "--watch", "AI", "--dry-run"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--dir is required", err.getvalue())
+
+    def test_webhook_proxy_scopes(self):
+        old_rules = hot._PROXY_RULES
+        try:
+            hot.set_proxy("intl=http://127.0.0.1:7890,cn=direct")
+            self.assertEqual(hot._notify_proxy("whatsapp"), "http://127.0.0.1:7890")
+            self.assertEqual(hot._notify_proxy("line"), "http://127.0.0.1:7890")
+            self.assertEqual(hot._notify_proxy("matrix"), "http://127.0.0.1:7890")
+            self.assertEqual(hot._notify_proxy("googlechat"), "http://127.0.0.1:7890")
+            self.assertIsNone(hot._notify_proxy("wecom"))
+            self.assertIsNone(hot._notify_proxy("signal"))
+            self.assertIsNone(hot._notify_proxy("gotify"))
+            # per-channel override wins over the group rule
+            hot.set_proxy("intl=http://127.0.0.1:7890,slack=direct,matrix=http://127.0.0.1:7891")
+            self.assertIsNone(hot._notify_proxy("slack"))
+            self.assertEqual(hot._notify_proxy("matrix"), "http://127.0.0.1:7891")
+            self.assertEqual(hot._notify_proxy("discord"), "http://127.0.0.1:7890")
+        finally:
+            hot._PROXY_RULES = old_rules
 
     def test_trimming_and_markup_escaping(self):
         items = [{"rank": r, "title": f"很长的标题{r}" + "长" * 60, "url": f"https://example.com/{r}",
@@ -2604,7 +2820,7 @@ class NotifyTests(_SnapshotFactoryMixin, unittest.TestCase):
             if must_trim:
                 self.assertIn("未显示", text)
         post = hot._build_webhook_request("feishu", "https://open.feishu.cn/open-apis/bot/v2/hook/K",
-                                          msg, "")[1]
+                                          msg, "")[2]
         rows = post["content"]["post"]["zh_cn"]["content"]
         self.assertTrue(any(node.get("tag") == "a" for row in rows for node in row))
         post_chars = sum(len(str(node.get("text") or "")) for row in rows for node in row)
@@ -2666,6 +2882,47 @@ class NotifyTests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertFalse(ok)
         ok, _ = hot._webhook_outcome("discord", 204, "")
         self.assertTrue(ok)
+        # overseas IM / push channels
+        ok, _ = hot._webhook_outcome("viber", 200, '{"status":0,"status_message":"ok"}')
+        self.assertTrue(ok)
+        ok, err = hot._webhook_outcome("viber", 200, '{"status":2,"status_message":"invalid receiver"}')
+        self.assertFalse(ok)
+        self.assertIn("invalid receiver", err)
+        ok, _ = hot._webhook_outcome("pushover", 200, '{"status":1,"request":"abc"}')
+        self.assertTrue(ok)
+        ok, err = hot._webhook_outcome("pushover", 200, '{"status":0,"errors":["user key is invalid"]}')
+        self.assertFalse(ok)
+        self.assertIn("user key is invalid", err)
+        ok, _ = hot._webhook_outcome("whatsapp", 200, '{"messages":[{"id":"wamid.1"}]}')
+        self.assertTrue(ok)
+        ok, err = hot._webhook_outcome("whatsapp", 400, '{"error":{"message":"Invalid OAuth access token","code":190}}')
+        self.assertFalse(ok)
+        self.assertIn("Invalid OAuth access token", err)
+        ok, err = hot._webhook_outcome("whatsapp", 200, '{"error":{"message":"recipient not in 24h window","code":131047}}')
+        self.assertFalse(ok)
+        self.assertIn("24h window", err)
+        ok, _ = hot._webhook_outcome("matrix", 200, '{"event_id":"$abc"}')
+        self.assertTrue(ok)
+        ok, err = hot._webhook_outcome("matrix", 200, '{"errcode":"M_FORBIDDEN","error":"Invalid access token"}')
+        self.assertFalse(ok)
+        self.assertIn("M_FORBIDDEN", err)
+        ok, _ = hot._webhook_outcome("line", 200, "{}")
+        self.assertTrue(ok)
+        ok, err = hot._webhook_outcome("line", 400, '{"message":"Invalid reply token"}')
+        self.assertFalse(ok)
+        self.assertIn("Invalid reply token", err)
+        ok, err = hot._webhook_outcome("gotify", 401, '{"error":"You are not allowed to send message","errorCode":401}')
+        self.assertFalse(ok)
+        self.assertIn("not allowed", err)
+        ok, err = hot._webhook_outcome("signal", 400, '{"error":"Failed to send message"}')
+        self.assertFalse(ok)
+        self.assertIn("Failed to send", err)
+        ok, err = hot._webhook_outcome("googlechat", 403, '{"error":{"code":403,"message":"The caller does not have permission"}}')
+        self.assertFalse(ok)
+        self.assertIn("does not have permission", err)
+        ok, err = hot._webhook_outcome("webex", 401, '{"message":"Invalid token"}')
+        self.assertFalse(ok)
+        self.assertIn("Invalid token", err)
         # error details must never echo URLs
         ok, err = hot._webhook_outcome("json", 400, '{"message":"bad hook https://secret.example/abc"}')
         self.assertNotIn("secret.example", err)
@@ -2766,10 +3023,16 @@ class NotifyTests(_SnapshotFactoryMixin, unittest.TestCase):
         self.assertEqual(res["status"], "dry_run")
         self.assertIn("每日热点简报", res["message"])
         self.assertIn("重点关注", res["message"])
-        targets = hot.resolve_webhooks(["https://ntfy.sh/topic-x", "https://example.com/hook"])
+        targets = hot.resolve_webhooks(["https://ntfy.sh/topic-x", "https://example.com/hook",
+                                        "matrix | https://matrix.example.org/_matrix/client/v3/rooms/!r:ex/send/m.room.message?access_token=SECRET"])
         res = hot.notify_deliver(data, webhooks=targets, dry_run=True)
-        self.assertEqual([p["kind"] for p in res["previews"]], ["ntfy", "json"])
+        self.assertEqual([p["kind"] for p in res["previews"]], ["ntfy", "json", "matrix"])
         self.assertNotIn("topic-x", json.dumps(res["previews"]))
+        self.assertNotIn("SECRET", json.dumps(res["previews"]))
+        matrix_preview = res["previews"][2]["text"]
+        self.assertNotIn("<b>", matrix_preview)
+        self.assertIn("每日热点简报", matrix_preview)
+        self.assertIn("(https://example.com/1)", matrix_preview)
         with self.assertRaises(ValueError):
             hot.notify_deliver(data)
         # dry-run never writes state
