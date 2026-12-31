@@ -3454,6 +3454,129 @@ class OptimizationTests(_SnapshotFactoryMixin, unittest.TestCase):
         import inspect
         self.assertLess(len(inspect.getsource(hot.main).splitlines()), 30)
 
+    def test_load_json_text_cache_isolates_mutations(self):
+        path = os.path.join(self.tmp, "snap.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"platform": "weibo", "items": [{"rank": 1, "title": "A"}]}, fh)
+        cache = {}
+        first = hot._load_json(path, cache)
+        first["items"][0]["title"] = "mutated"
+        second = hot._load_json(path, cache)
+        self.assertEqual(second["items"][0]["title"], "A")
+        self.assertEqual(len(cache), 1)
+        self.assertIn(os.path.abspath(path), cache)
+
+    def test_brief_snapshots_shares_one_snapshot_cache(self):
+        from unittest.mock import patch
+        self.write_snapshot("weibo", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            hot.item(1, "AI 突破", "https://example.com/ai", heat=100),
+        ])
+        self.write_snapshot("weibo", "20261219T100000000000", "2026-12-19T10:00:00+08:00", [
+            hot.item(1, "AI 突破", "https://example.com/ai", heat=200),
+            hot.item(2, "其他", "https://example.com/b", heat=50),
+        ])
+        seen = []
+        orig = hot._load_json
+
+        def spy(path, cache=None):
+            seen.append(cache)
+            return orig(path, cache)
+
+        with patch.object(hot, "_load_json", side_effect=spy):
+            hot.brief_snapshots(self.tmp, date="2026-12-19", top=3, watch=["AI"])
+        self.assertGreater(len(seen), 2)
+        self.assertTrue(all(c is seen[0] for c in seen))
+        self.assertLess(len(seen[0]), len(seen))
+
+    def _notify_fixture(self):
+        self.write_snapshot("weibo", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            hot.item(1, "AI 突破", "https://example.com/ai", heat=100),
+        ])
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3, watch=["AI"])
+        targets = hot.resolve_webhooks([f"https://example.com/hook{i}" for i in range(3)])
+        return data, targets
+
+    def test_notify_deliver_concurrent_preserves_order_and_state(self):
+        from unittest.mock import patch
+        data, targets = self._notify_fixture()
+        state = os.path.join(self.tmp, "notify-state.json")
+        with patch.object(hot, "_post_webhook", return_value=(200, "{}")):
+            res = hot.notify_deliver(data, webhooks=targets, state_path=state, workers=3)
+        self.assertEqual(res["status"], "sent")
+        self.assertEqual((res["sent"], res["failed"]), (3, 0))
+        self.assertEqual([t["kind"] for t in res["targets"]], ["json"] * 3)
+        self.assertTrue(res["state_updated"])
+        self.assertTrue(res["keys"])
+        self.assertNotIn("TOPSECRET", json.dumps(res))
+
+    def test_notify_deliver_concurrent_failure_does_not_advance_state(self):
+        from unittest.mock import patch
+        data, targets = self._notify_fixture()
+        state = os.path.join(self.tmp, "notify-state.json")
+        with patch.object(hot, "_post_webhook", return_value=(500, "boom")):
+            res = hot.notify_deliver(data, webhooks=targets, state_path=state, workers=3)
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual((res["sent"], res["failed"]), (0, 3))
+        self.assertFalse(res.get("state_updated"))
+        self.assertFalse(os.path.exists(state))
+
+    def test_notify_cli_workers_flag(self):
+        from unittest.mock import patch
+        self._notify_fixture()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit):
+                hot.main(["notify", "--help"])
+        self.assertIn("--workers", buf.getvalue())
+        seen = {}
+        with patch.object(hot, "notify_deliver", side_effect=lambda *a, **kw: seen.update(kw) or {
+            "status": "dry_run", "targets": [], "sections": [], "message": ""}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc = hot.main(["notify", "--dir", self.tmp, "--workers", "4", "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen.get("workers"), 4)
+
+    def test_doctor_live_md_failure_breakdown(self):
+        from unittest.mock import patch
+        payload = {"platforms": [
+            {"platform": "threads", "name": "Threads", "ready": False, "mode": "token"},
+            {"platform": "youtube", "name": "YouTube", "ready": False, "mode": "token"},
+            {"platform": "tiktok", "name": "TikTok", "ready": True, "mode": "free"},
+        ]}
+        def fake_adapter(limit, region, timeout):
+            raise hot.FetchError("blocked", code="http_403")
+        orig = dict(hot.ADAPTERS)
+        try:
+            for slug in ("threads", "youtube", "tiktok"):
+                hot.ADAPTERS[slug] = fake_adapter
+            with patch.object(hot, "doctor_payload", return_value=payload):
+                live = hot.doctor_live(timeout=1, platforms=["threads", "youtube", "tiktok"])
+        finally:
+            hot.ADAPTERS.clear()
+            hot.ADAPTERS.update(orig)
+        md = hot.render_doctor_live_md(live)
+        self.assertIn("失败原因分组", md)
+        self.assertIn("`http_403` (3)", md)
+        prev = hot._LANG
+        hot.set_lang("en")
+        try:
+            self.assertIn("Failure breakdown", hot.render_doctor_live_md(live))
+        finally:
+            hot.set_lang(prev)
+
+    def test_deliver_one_target_sanitizes_error_url(self):
+        from unittest.mock import patch
+        data, targets = self._notify_fixture()
+        msg = {
+            "title": "t", "date": "2026-12-19", "keys": ["k"],
+            "sections": [{"name": "watch", "items": [{"title": "AI 突破", "url": "https://example.com/ai"}]}],
+        }
+        with patch.object(hot, "_post_webhook", side_effect=OSError("failed https://secret.example/hook")):
+            entry = hot._deliver_one_target(targets[0], msg, timeout=1)
+        self.assertFalse(entry["ok"])
+        self.assertIn("[url]", entry["error"])
+        self.assertNotIn("secret.example", entry["error"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -105,7 +105,7 @@ python3 -IB scripts/hot.py schedule uninstall
 - `--limit N`：每平台条数，默认 10，上限 100
 - `--region US`：对 `x` / `tiktok` / `youtube` / `threads` / `google_trends` / `appstore` / `steam` 生效，默认 `US`（`UK` 自动映射为 `GB`）
 - `--timeout 15`：单请求超时秒数（小红书适配器下限 20s）；每个平台另有硬性总预算（普通抓取 `timeout+5s`，`doctor --live` 严格等于 `timeout`）
-- `--workers N`：`fetch all` / `doctor --live` 的最大并发平台数（1–32，默认 12）；网络受限或目标站易限流时可调低
+- `--workers N`：`fetch all` / `doctor --live` 的最大并发平台数（1–32，默认 12）；网络受限或目标站易限流时可调低。`notify` 也接受 `--workers N`（1–8，默认 1 串行），多通道推送时可调高以并行发送
 - `--proxy RULES`：单 URL 应用于全部平台；`auto` 自动探测系统代理并设为 `intl=代理,cn=direct`；或逗号分隔 `scope=URL`，scope 为 `all` / `intl`（海外平台：X、TikTok、YouTube、Reddit、Threads、Google Trends、Hacker News、GitHub、Bluesky、Mastodon、Wikipedia、App Store、Steam、RSS 订阅）/ `cn`（其余）/ 平台 slug，`direct` 强制直连，`auto` 运行时解析。优先级：平台 > 分组 > all > 直连。默认忽略环境变量代理直连；也可用 `SOCIAL_HOT_PROXY`；`--proxy` 可放在子命令前或后
 - `--cache-minutes N`：成功结果缓存 N 分钟（默认 0 关闭）
 - `--platforms a,b,c`：`fetch all` 时只抓指定平台
@@ -132,7 +132,7 @@ python3 -IB scripts/hot.py schedule uninstall
 
 `fetch` 审计：`--audit-log FILE` 追加每平台 JSONL 审计记录（`ts` / `platform` / `status` / `count` / `backend` / `error_code` / `latency_ms` / `proxied` / `version`，不记录 URL 或代理地址）。
 
-`doctor --live`：`--platform slug[,slug...]|all`（默认 `all`）、`--timeout 10`、`--format`、`--proxy`；探测 `rss` 时用 `--rss-feed` / `--rss-file` 提供订阅源。live 探测为单次请求、不重试，每个平台有严格总预算（等于 `--timeout`）。
+`doctor --live`：`--platform slug[,slug...]|all`（默认 `all`）、`--timeout 10`、`--format`、`--proxy`、`--workers`；探测 `rss` 时用 `--rss-feed` / `--rss-file` 提供订阅源。live 探测为单次请求、不重试，每个平台有严格总预算（等于 `--timeout`）；Markdown 输出末尾按 `error_code` 给出失败原因分组，JSON 结构不变。
 
 ## 自定义 RSS/Atom 订阅
 

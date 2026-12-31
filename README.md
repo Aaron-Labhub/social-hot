@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml/badge.svg)](https://github.com/Aaron-Labhub/social-hot/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-0.16.0-blue)
+![Version](https://img.shields.io/badge/version-0.17.0-blue)
 
 支持平台：**B站、抖音、微博、知乎、小红书、快手、微信公众号、X、TikTok、YouTube、Reddit、Threads、Google Trends、Hacker News、GitHub、Bluesky、Mastodon、Wikipedia、App Store、Steam**（20 个主流平台）+ **RSS 订阅**（自定义 RSS/Atom 订阅源），共 21 个来源。
 
@@ -168,7 +168,7 @@ AI 会根据你当前使用的语言输出中文或英文结果；网页右上�
 ## 工作原理
 
 1. `SKILL.md` 是给 AI 看的技能说明：规定什么时候触发、怎么执行、如何安全解读数据。
-2. AI 在对话中按需调用内部脚本 `scripts/hot.py`（纯 Python 标准库，本地执行），拿回结构化结果后再用人话讲给你或生成网页；`fetch all` 与 `doctor --live` 默认最多 12 个平台并发，可用 `--workers N`（1–32）按网络环境调整。
+2. AI 在对话中按需调用内部脚本 `scripts/hot.py`（纯 Python 标准库，本地执行），拿回结构化结果后再用人话讲给你或生成网页；`fetch all` 与 `doctor --live` 默认最多 12 个平台并发，可用 `--workers N`（1–32）按网络环境调整；`notify` 支持 `--workers N`（1–8，默认 1 串行）并行推送多个通道。
 3. 快照只保存在你指定的本地目录（成功结果才落盘，按时间戳命名，可限制保留份数自动清理）；关注词、筛选状态与你的批注只保存在你自己浏览器里，不上传；Webhook 地址与增量推送状态只保存在你本机（或你指定的文件），推送内容只发往你自己配置的群机器人。
 
 ## 安全与治理

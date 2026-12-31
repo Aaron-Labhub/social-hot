@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.17.0 (2026-12-31)
+
+- **Brief performance**: scoped raw-text snapshot cache shared across the latest / rank-history / diff / trend stages of a single `brief_snapshots` call. On a 20-platform × 30-round dataset, snapshot file opens drop from 1100 to 400 (−64%) and generation time from 0.209s to 0.107s (−49%), with byte-identical brief data and rendered output
+- **Notify concurrency & structure**: extracted `_deliver_one_target()` for a single webhook and added `notify --workers N` (1–8, default 1 = sequential for backward compatibility). With 4 channels the wall-clock delivery drops from 0.808s to 0.213s (−74%); result order, incremental state and secret masking are unchanged
+- **Diagnostics**: `doctor --live` Markdown output now appends a bilingual failure breakdown grouped by `error_code` (e.g. `http_403`, `missing_token`, `timeout`), making connectivity issues quicker to triage; JSON output is unchanged
+- Offline tests grow to 181 and pass on Python 3.9+
+
 ## 0.16.0 (2026-12-31)
 
 - **Fetch reliability**: cached urllib openers and a shared SSL context per proxy route (`_opener_for`) instead of rebuilding both on every request; gzip/deflate decompression errors now surface as `parse_error` and raw deflate payloads are accepted; `http_request` only retries when the remaining deadline leaves room for backoff plus a real attempt; `hot_x` fallback wait respects the hard deadline and is skipped during `doctor --live`

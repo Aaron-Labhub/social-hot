@@ -61,7 +61,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -2185,9 +2185,21 @@ def _sanitize_snapshot(snap: Dict[str, Any]) -> Dict[str, Any]:
     return snap
 
 
-def _load_json(path: str) -> Dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
+def _load_json(path: str, cache: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Load a snapshot JSON object; optional ``cache`` stores raw text per canonical path.
+
+    Caching raw text (rather than parsed objects) keeps every caller isolated from
+    mutations by other callers while avoiding repeated file opens in a brief run.
+    """
+    key = os.path.abspath(os.path.normpath(path)) if cache is not None else ""
+    if cache is not None and key in cache:
+        raw = cache[key]
+    else:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+        if cache is not None:
+            cache[key] = raw
+    data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("snapshot is not a JSON object")
     return _sanitize_snapshot(data)
@@ -2221,7 +2233,8 @@ def _rank_within(it: Dict[str, Any], depth: Optional[int]) -> bool:
 
 
 def diff_platform(directory: str, slug: str, compare_to: str = "prev",
-                  as_of: Optional[str] = None) -> Dict[str, Any]:
+                  as_of: Optional[str] = None,
+                  cache: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Compare snapshots for one platform.
 
     ``compare_to="prev"`` compares the latest two snapshots; ``"first"`` compares
@@ -2250,7 +2263,7 @@ def diff_platform(directory: str, slug: str, compare_to: str = "prev",
         base["message"] = "no snapshots found"
         return base
     try:
-        current = _load_json(os.path.join(folder, files[-1]))
+        current = _load_json(os.path.join(folder, files[-1]), cache)
     except (OSError, ValueError) as exc:
         base["status"] = "error"
         base["message"] = f"cannot read latest snapshot: {exc}"
@@ -2262,7 +2275,7 @@ def diff_platform(directory: str, slug: str, compare_to: str = "prev",
         return base
     baseline_file = files[0] if compare_to == "first" else files[-2]
     try:
-        previous = _load_json(os.path.join(folder, baseline_file))
+        previous = _load_json(os.path.join(folder, baseline_file), cache)
     except (OSError, ValueError) as exc:
         base["status"] = "error"
         base["message"] = f"cannot read previous snapshot: {exc}"
@@ -2310,7 +2323,8 @@ def diff_platform(directory: str, slug: str, compare_to: str = "prev",
 
 
 def diff_snapshots(directory: str, platforms: Optional[List[str]] = None,
-                   compare_to: str = "prev", as_of: Optional[str] = None) -> Dict[str, Any]:
+                   compare_to: str = "prev", as_of: Optional[str] = None,
+                   cache: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     as_of_key = _normalize_date_key(as_of)
     slugs = platforms or default_slugs_for_dir(directory)
     return {
@@ -2318,7 +2332,7 @@ def diff_snapshots(directory: str, platforms: Optional[List[str]] = None,
         "dir": os.path.abspath(os.path.expanduser(directory)),
         "compare_to": compare_to,
         "as_of": _format_date_key(as_of_key),
-        "platforms": [diff_platform(directory, slug, compare_to, as_of_key) for slug in slugs],
+        "platforms": [diff_platform(directory, slug, compare_to, as_of_key, cache) for slug in slugs],
     }
 
 
@@ -2442,7 +2456,8 @@ def _render_diff_md_en(data: Dict[str, Any]) -> str:
 # --------------------------------------------------------------------------- #
 
 def _load_platform_snapshots(directory: str, slug: str, window: int = 20,
-                             as_of_key: Optional[str] = None) -> Tuple[List[Tuple[str, Dict[str, Any]]], int]:
+                             as_of_key: Optional[str] = None,
+                             cache: Optional[Dict[str, str]] = None) -> Tuple[List[Tuple[str, Dict[str, Any]]], int]:
     """Load snapshots for one platform, oldest → newest, limited to the window."""
     folder = os.path.join(os.path.expanduser(directory), slug)
     files = _snapshot_files(folder)
@@ -2454,14 +2469,15 @@ def _load_platform_snapshots(directory: str, slug: str, window: int = 20,
     unreadable = 0
     for name in files:
         try:
-            snaps.append((name, _load_json(os.path.join(folder, name))))
+            snaps.append((name, _load_json(os.path.join(folder, name), cache)))
         except (OSError, ValueError):
             unreadable += 1
     return snaps, unreadable
 
 
 def trend_platform(directory: str, slug: str, window: int = 20, as_of: Optional[str] = None,
-                   min_streak: int = 2, top: int = 5) -> Dict[str, Any]:
+                   min_streak: int = 2, top: int = 5,
+                   cache: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Per-platform trend metrics from its snapshot history.
 
     - persistent: items on the latest snapshot whose consecutive streak (ending
@@ -2485,7 +2501,7 @@ def trend_platform(directory: str, slug: str, window: int = 20, as_of: Optional[
         "rising": [],
         "message": None,
     }
-    snaps, _unreadable = _load_platform_snapshots(directory, slug, window, as_of_key)
+    snaps, _unreadable = _load_platform_snapshots(directory, slug, window, as_of_key, cache)
     base["snapshot_count"] = len(snaps)
     if not snaps:
         base["message"] = "no snapshots found"
@@ -2616,7 +2632,8 @@ def trend_platform(directory: str, slug: str, window: int = 20, as_of: Optional[
 
 
 def topic_diffusion(directory: str, platforms: Optional[List[str]] = None, window: int = 20,
-                    as_of: Optional[str] = None) -> List[Dict[str, Any]]:
+                    as_of: Optional[str] = None,
+                    cache: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """Cross-platform diffusion order: when a topic first appeared on each platform.
 
     Items from all snapshots in the window are clustered with the same heuristic
@@ -2629,7 +2646,7 @@ def topic_diffusion(directory: str, platforms: Optional[List[str]] = None, windo
     far_future = datetime(9999, 12, 31, tzinfo=CN_TZ)
     clusters: List[Dict[str, Any]] = []
     for slug in slugs:
-        snaps, _unreadable = _load_platform_snapshots(directory, slug, window, as_of_key)
+        snaps, _unreadable = _load_platform_snapshots(directory, slug, window, as_of_key, cache)
         name = PLATFORM_NAMES.get(slug, slug)
         depths = [_snapshot_depth(snap) for _filename, snap in snaps]
         depth = min(depths) if depths and all(depths) else None
@@ -2693,12 +2710,14 @@ def topic_diffusion(directory: str, platforms: Optional[List[str]] = None, windo
 
 
 def trend_snapshots(directory: str, platforms: Optional[List[str]] = None, window: int = 20,
-                    as_of: Optional[str] = None, min_streak: int = 2, top: int = 5) -> Dict[str, Any]:
+                    as_of: Optional[str] = None, min_streak: int = 2, top: int = 5,
+                    cache: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     as_of_key = _normalize_date_key(as_of)
     slugs = platforms or default_slugs_for_dir(directory)
     rows = [trend_platform(directory, slug, window=window, as_of=as_of_key,
-                           min_streak=min_streak, top=top) for slug in slugs]
-    diffusion = topic_diffusion(directory, platforms=slugs, window=window, as_of=as_of_key)
+                           min_streak=min_streak, top=top, cache=cache) for slug in slugs]
+    diffusion = topic_diffusion(directory, platforms=slugs, window=window, as_of=as_of_key,
+                                cache=cache)
     summary = {
         "platforms_total": len(rows),
         "platforms_with_trend": sum(1 for r in rows if r["status"] == "ok"),
@@ -2885,13 +2904,14 @@ _HISTORY_WINDOW = 12
 
 
 def _item_rank_history(directory: str, slug: str, as_of_key: Optional[str],
-                       window: int = _HISTORY_WINDOW) -> Dict[str, List[Optional[int]]]:
+                       window: int = _HISTORY_WINDOW,
+                       cache: Optional[Dict[str, str]] = None) -> Dict[str, List[Optional[int]]]:
     """Rank history (oldest → newest) for every item on the latest snapshot.
 
     Missing snapshots are ``None`` so the sparkline shows gaps; ranks beyond the
     window's shallowest snapshot are treated as missing (same rule as ``trend``).
     """
-    snaps, _unreadable = _load_platform_snapshots(directory, slug, window, as_of_key)
+    snaps, _unreadable = _load_platform_snapshots(directory, slug, window, as_of_key, cache)
     if not snaps:
         return {}
     depths = [_snapshot_depth(snap) for _name, snap in snaps]
@@ -3534,6 +3554,7 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
         date_key = max(keys)
     date_display = _format_date_key(date_key)
 
+    snap_cache: Dict[str, str] = {}
     latest_results: List[Dict[str, Any]] = []
     missing: List[Dict[str, Any]] = []
     for slug in slugs:
@@ -3544,7 +3565,7 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
             missing.append({"platform": slug, "name": name})
             continue
         try:
-            snap = _load_json(os.path.join(folder, files[-1]))
+            snap = _load_json(os.path.join(folder, files[-1]), snap_cache)
         except (OSError, ValueError) as exc:
             missing.append({"platform": slug, "name": name, "error": str(exc)})
             continue
@@ -3559,7 +3580,7 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
     latest_by_slug = {r["platform"]: r for r in latest_results}
 
     for r in latest_results:
-        history = _item_rank_history(root, r["platform"], date_key)
+        history = _item_rank_history(root, r["platform"], date_key, cache=snap_cache)
         for it in r.get("items") or []:
             if isinstance(it, dict):
                 it["rank_history"] = history.get(_item_key(it), [])
@@ -3572,8 +3593,8 @@ def brief_snapshots(directory: str, date: Optional[str] = None, top: int = 5,
     for c in cross:
         c["verdict"] = _cross_verdict_core(c["topic"], c["members"], times_map, "zh")
         c["verdict_en"] = _cross_verdict_core(c["topic"], c["members"], times_map, "en")
-    changes = diff_snapshots(directory, slugs, compare_to="prev", as_of=date_key)
-    trend = trend_snapshots(directory, slugs, window=20, as_of=date_key, top=top)
+    changes = diff_snapshots(directory, slugs, compare_to="prev", as_of=date_key, cache=snap_cache)
+    trend = trend_snapshots(directory, slugs, window=20, as_of=date_key, top=top, cache=snap_cache)
     diffusion_rows = trend["diffusion"]
     for c in diffusion_rows:
         c["verdict"] = diffusion_verdict(c, "zh")
@@ -6268,6 +6289,16 @@ def render_doctor_live_md(data: Dict[str, Any]) -> str:
             f"| {p_name} `{r['platform']}` | {'yes' if r['ready'] else 'no'} | {r['mode']} | "
             f"{r['status']} | {r['latency_ms']}ms | {r['count']} | {detail.replace('|', '/')} |"
         )
+    failures = [r for r in data["platforms"] if r["status"] != "ok"]
+    if failures:
+        groups: Dict[str, List[str]] = {}
+        for r in failures:
+            groups.setdefault(r.get("error_code") or "unknown_error", []).append(r["platform"])
+        breakdown = "; ".join(
+            f"`{code}` ({len(slugs)}): {', '.join(slugs)}"
+            for code, slugs in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        )
+        lines += ["", f"- {'Failure breakdown' if en else '失败原因分组'}：{breakdown}"]
     return "\n".join(lines).strip() + "\n"
 
 
@@ -7524,11 +7555,45 @@ def _save_notify_state(path: str, seen: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+_NOTIFY_MAX_WORKERS = 8
+
+
+def _deliver_one_target(target: Dict[str, str], msg: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+    """Build and send one webhook payload; returns a sanitized result entry."""
+    kind = target["kind"]
+    sections, dropped = _trim_notify_sections(msg, kind)
+    text = _render_notify_blocks(msg, sections, _NOTIFY_DIALECT.get(kind, "plain"), dropped=dropped)
+    started = time.monotonic()
+    entry: Dict[str, Any] = {"kind": kind, "target": target["target"], "ok": False,
+                             "error": None, "error_code": None, "latency_ms": None}
+    try:
+        method, post_url, payload, headers, raw_body = _build_webhook_request(
+            kind, target["url"], msg, text, sections, dropped)
+        status, body = _post_webhook(post_url, payload, method=method, headers=headers,
+                                     raw_body=raw_body, proxy=_notify_proxy(kind), timeout=timeout)
+        ok, err = _webhook_outcome(kind, status, body)
+        entry["http_status"] = status
+        entry["ok"] = ok
+        if not ok:
+            entry["error"] = err
+            entry["error_code"] = (err or "error").split(":", 1)[0].strip().replace(" ", "_")
+    except (FetchError, urllib.error.URLError, OSError, ssl.SSLError, TimeoutError, ValueError) as exc:
+        timed_out = isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in str(exc).lower()
+        code = "timeout" if timed_out else "network_error"
+        detail = re.sub(r"https?://\S+", "[url]", str(exc)).replace("\n", " ")[:120]
+        entry["error"] = f"{code}: {type(exc).__name__}" + (f" ({detail})" if detail else "")
+        entry["error_code"] = code
+    entry["latency_ms"] = int(round((time.monotonic() - started) * 1000))
+    return entry
+
+
 def notify_deliver(data: Dict[str, Any], *, lang: Any = None, webhooks: Optional[List[Dict[str, str]]] = None,
                    state_path: str = "", mode: str = "incremental", only: str = "all",
                    max_items: int = 5, title: str = "", page_url: str = "",
-                   dry_run: bool = False, timeout: float = 10.0) -> Dict[str, Any]:
-    """Push the brief to webhook targets. Returns a result dict (also used by --format json).
+                   dry_run: bool = False, timeout: float = 10.0,
+                   workers: int = 1) -> Dict[str, Any]:
+    """Push the brief to webhook targets.
+ Returns a result dict (also used by --format json).
 
     incremental mode only includes items not present in the state file and skips sending
     when nothing is new; state is updated only after at least one channel succeeds, so a
@@ -7570,35 +7635,14 @@ def notify_deliver(data: Dict[str, Any], *, lang: Any = None, webhooks: Optional
     if not targets:
         raise ValueError("no webhook configured: pass --webhook URL, set SOCIAL_HOT_WEBHOOKS, "
                          "or create ~/.config/social-hot/notify-webhooks.txt")
-    any_ok = False
-    for t in targets:
-        kind = t["kind"]
-        sections, dropped = _trim_notify_sections(msg, kind)
-        text = _render_notify_blocks(msg, sections, _NOTIFY_DIALECT.get(kind, "plain"), dropped=dropped)
-        started = time.monotonic()
-        entry: Dict[str, Any] = {"kind": kind, "target": t["target"], "ok": False,
-                                 "error": None, "error_code": None, "latency_ms": None}
-        try:
-            method, post_url, payload, headers, raw_body = _build_webhook_request(
-                kind, t["url"], msg, text, sections, dropped)
-            status, body = _post_webhook(post_url, payload, method=method, headers=headers,
-                                         raw_body=raw_body, proxy=_notify_proxy(kind), timeout=timeout)
-            ok, err = _webhook_outcome(kind, status, body)
-            entry["http_status"] = status
-            entry["ok"] = ok
-            if not ok:
-                entry["error"] = err
-                entry["error_code"] = (err or "error").split(":", 1)[0].strip().replace(" ", "_")
-            else:
-                any_ok = True
-        except (FetchError, urllib.error.URLError, OSError, ssl.SSLError, TimeoutError, ValueError) as exc:
-            timed_out = isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in str(exc).lower()
-            code = "timeout" if timed_out else "network_error"
-            detail = re.sub(r"https?://\S+", "[url]", str(exc)).replace("\n", " ")[:120]
-            entry["error"] = f"{code}: {type(exc).__name__}" + (f" ({detail})" if detail else "")
-            entry["error_code"] = code
-        entry["latency_ms"] = int(round((time.monotonic() - started) * 1000))
-        result["targets"].append(entry)
+    max_workers = min(_effective_workers(workers), len(targets), _NOTIFY_MAX_WORKERS) if workers and workers > 1 else 1
+    if max_workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            entries = list(pool.map(lambda t: _deliver_one_target(t, msg, timeout), targets))
+    else:
+        entries = [_deliver_one_target(t, msg, timeout) for t in targets]
+    result["targets"] = entries
+    any_ok = any(e["ok"] for e in entries)
     sent = sum(1 for t in result["targets"] if t["ok"])
     result["sent"] = sent
     result["failed"] = len(result["targets"]) - sent
@@ -7882,6 +7926,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_notify.add_argument("--page-url", default="",
                           help="Optional http(s) link to the full brief page included in the message")
     p_notify.add_argument("--timeout", type=float, default=10.0, help="Per-webhook request timeout seconds")
+    p_notify.add_argument("--workers", type=int, default=1,
+                         help=f"Max concurrent webhook deliveries (1-{_NOTIFY_MAX_WORKERS}, default 1 = sequential)")
     p_notify.add_argument("--dry-run", action="store_true",
                           help="Render the message(s) without sending or updating the state file")
     p_notify.add_argument("--format", choices=["markdown", "json"], default="markdown")
@@ -8159,7 +8205,8 @@ def _cmd_notify(args: argparse.Namespace) -> int:
         result = notify_deliver(data, lang=args.lang, webhooks=webhooks, state_path=state_path,
                                 mode=args.mode, only=args.only, max_items=args.max_items,
                                 title=args.title or "", page_url=page_url,
-                                dry_run=args.dry_run, timeout=args.timeout)
+                                dry_run=args.dry_run, timeout=args.timeout,
+                                workers=getattr(args, "workers", 1))
         if args.format == "json":
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
