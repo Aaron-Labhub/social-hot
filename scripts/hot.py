@@ -61,7 +61,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.15.1"
+__version__ = "0.16.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -134,6 +134,11 @@ _PROXY_AUTO: Dict[str, Any] = {"enabled": False, "resolved": None, "source": Non
 _AUTO_PROXY_CACHE: Optional[str] = None
 _AUTO_PROXY_DETECTED = False
 _LOCAL_PROXY_PORTS = (7897, 7890, 1087, 10809)
+_DEFAULT_WORKERS = 12
+_MAX_WORKERS = 32
+_SSL_CTX = ssl.create_default_context()
+_OPENER_LOCK = threading.Lock()
+_OPENER_CACHE: Dict[Optional[str], urllib.request.OpenerDirector] = {}
 _TLS = threading.local()
 _CACHE_MINUTES: int = 0
 _CACHE_DIR: str = os.path.join(os.path.expanduser("~"), ".cache", "social-hot")
@@ -294,26 +299,51 @@ def set_cache(minutes: int, directory: Optional[str] = None) -> None:
 # HTTP helpers
 # --------------------------------------------------------------------------- #
 
+def _opener_for(proxy: Optional[str]) -> urllib.request.OpenerDirector:
+    """Return a cached opener for the given proxy (None = direct).
+
+    Creating an SSL context and an opener per request is measurable overhead under
+    concurrent fetches; urllib's default handlers are stateless and safe to share.
+    """
+    with _OPENER_LOCK:
+        opener = _OPENER_CACHE.get(proxy)
+        if opener is None:
+            if len(_OPENER_CACHE) >= 32:
+                _OPENER_CACHE.clear()
+            handler = (urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+                       if proxy else urllib.request.ProxyHandler({}))
+            opener = urllib.request.build_opener(
+                handler, urllib.request.HTTPSHandler(context=_SSL_CTX)
+            )
+            _OPENER_CACHE[proxy] = opener
+        return opener
+
+
 def _request_once(
     method: str, url: str, headers: Dict[str, str], body: Optional[bytes], timeout: float,
 ) -> Tuple[int, bytes, Dict[str, str]]:
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    ctx = ssl.create_default_context()
     proxy = proxy_for(getattr(_TLS, "slug", None))
-    if proxy:
-        handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-    else:
-        handler = urllib.request.ProxyHandler({})
-    opener = urllib.request.build_opener(handler, urllib.request.HTTPSHandler(context=ctx))
+    opener = _opener_for(proxy)
     with opener.open(req, timeout=timeout) as resp:
         raw = resp.read()
         status = resp.status
         resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+    host = urllib.parse.urlsplit(url).netloc
     encoding = resp_headers.get("content-encoding", "").lower()
     if "gzip" in encoding:
-        raw = gzip.decompress(raw)
+        try:
+            raw = gzip.decompress(raw)
+        except (OSError, zlib.error) as exc:
+            raise FetchError(f"Invalid gzip payload from {host}", code="parse_error") from exc
     elif "deflate" in encoding:
-        raw = zlib.decompress(raw)
+        try:
+            raw = zlib.decompress(raw)
+        except zlib.error:
+            try:  # some servers emit raw deflate without zlib framing
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+            except zlib.error as exc:
+                raise FetchError(f"Invalid deflate payload from {host}", code="parse_error") from exc
     return status, raw, resp_headers
 
 
@@ -377,6 +407,11 @@ def _remaining_budget() -> Optional[float]:
     return deadline - time.monotonic()
 
 
+def _can_retry(remaining: Optional[float], delay: float) -> bool:
+    """Only retry when the deadline leaves room for the backoff plus a real attempt."""
+    return remaining is None or delay + 0.5 < remaining
+
+
 def http_request(
     method: str,
     url: str,
@@ -413,7 +448,7 @@ def http_request(
                     retry_after = None
                 delay = _retry_delay(attempt, retry_after)
                 remaining = _remaining_budget()
-                if remaining is None or delay < remaining:
+                if _can_retry(remaining, delay):
                     time.sleep(delay)
                     continue
             raise FetchError(f"HTTP {exc.code} from {host}", code=f"http_{exc.code}") from exc
@@ -422,7 +457,7 @@ def http_request(
             if attempt < retries:
                 delay = _retry_delay(attempt)
                 remaining = _remaining_budget()
-                if remaining is None or delay < remaining:
+                if _can_retry(remaining, delay):
                     time.sleep(delay)
                     continue
             remaining = _remaining_budget()
@@ -965,8 +1000,11 @@ def hot_x(limit: int, region: str, timeout: float) -> Tuple[List[dict], str]:
         rows = payload.get("trends") or (payload.get("data") or {}).get("trends") or []
         if rows:
             break
-        if attempt == 0:
-            time.sleep(1.2)
+        if attempt == 0 and not getattr(_TLS, "live_probe", False):
+            remaining = _remaining_budget()
+            if remaining is None or remaining > 2.0:
+                delay = 1.2 if remaining is None else min(1.2, max(0.0, remaining - 0.5))
+                time.sleep(delay)
     if isinstance(rows, list):
         for idx, entry in enumerate(rows[:limit], 1):
             if not isinstance(entry, dict):
@@ -3973,6 +4011,8 @@ html[data-lang="zh"] .i-en,html[data-lang="en"] .i-zh{display:none!important}
 .head-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .lang-toggle{flex:none;font:inherit;font-size:12px;font-weight:600;line-height:1;padding:6px 12px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--muted);cursor:pointer}
 .lang-toggle:hover{border-color:var(--accent);color:var(--accent)}
+.change-toggle{flex:none;font:inherit;font-size:12px;line-height:1;padding:6px 10px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--muted);cursor:pointer;margin-left:8px}
+.change-toggle:hover{border-color:var(--accent);color:var(--accent)}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
@@ -4805,6 +4845,17 @@ _BRIEF_JS = r"""
   if (langBtn) {
     langBtn.addEventListener("click", function () { setLang(LANG === "en" ? "zh" : "en"); });
   }
+  var changeToggle = document.querySelector("[data-change-toggle]");
+  if (changeToggle) {
+    changeToggle.addEventListener("click", function () {
+      var groups = document.querySelectorAll("#changes details.change-group");
+      var allOpen = groups.length > 0 && Array.prototype.every.call(groups, function (g) { return g.open; });
+      Array.prototype.forEach.call(groups, function (g) { g.open = !allOpen; });
+      var zh = changeToggle.querySelector(".i-zh"), en = changeToggle.querySelector(".i-en");
+      if (zh) zh.textContent = allOpen ? "全部展开" : "全部收起";
+      if (en) en.textContent = allOpen ? "Expand all" : "Collapse all";
+    });
+  }
   var savedLang = null;
   try { savedLang = localStorage.getItem(LANG_KEY); } catch (e) {}
   if (savedLang === "zh" || savedLang === "en") setLang(savedLang);
@@ -5230,7 +5281,9 @@ def _brief_changes_html(data: Dict[str, Any], lang: str, bi: Callable[[str, str]
             f'<ul class="change-list">{"".join(rows)}</ul></details>'
         )
     if change_parts:
-        changes_html = "".join(change_parts)
+        toggle = ('<button type="button" class="change-toggle" data-change-toggle="1">'
+                  + bi("全部展开", "Expand all") + "</button>")
+        changes_html = toggle + "".join(change_parts)
     elif base_slugs:
         changes_html = ('<p class="empty">' + bi(
             "本轮为首次基线采集，下一轮采集后这里会显示新上榜、掉榜与排名变化。",
@@ -5805,8 +5858,20 @@ def write_brief_html_bundle(out_dir: str, data: Dict[str, Any], *, refresh: int 
 # Public API
 # --------------------------------------------------------------------------- #
 
+def _effective_workers(workers: Optional[int] = None) -> int:
+    """Bound concurrent fetch workers to 1.._MAX_WORKERS (default _DEFAULT_WORKERS)."""
+    if workers is None:
+        return _DEFAULT_WORKERS
+    return max(1, min(_MAX_WORKERS, int(workers)))
+
+
 def _cache_path(slug: str, limit: int, region: str) -> str:
-    return os.path.join(_CACHE_DIR, f"{slug}-{limit}-{(region or 'US').upper()}.json")
+    base = f"{slug}-{limit}-{(region or 'US').upper()}"
+    proxy = proxy_for(slug)
+    if proxy:
+        # Isolate caches by proxy so switching routes never serves stale results.
+        base += "-" + hashlib.sha1(proxy.encode("utf-8")).hexdigest()[:8]
+    return os.path.join(_CACHE_DIR, base + ".json")
 
 
 def _read_cache(path: str) -> Optional[Dict[str, Any]]:
@@ -5830,8 +5895,10 @@ def _read_cache(path: str) -> Optional[Dict[str, Any]]:
 def _write_cache(path: str, data: Dict[str, Any]) -> None:
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, path)
     except OSError:
         pass
 
@@ -5883,7 +5950,8 @@ def fetch_hot(platform: str, *, limit: int = 10, region: str = "US", timeout: fl
 
 
 def fetch_all(*, limit: int = 10, region: str = "US", timeout: float = 15.0,
-              platforms: Optional[List[str]] = None, cluster: bool = True) -> Dict[str, Any]:
+              platforms: Optional[List[str]] = None, cluster: bool = True,
+              workers: Optional[int] = None) -> Dict[str, Any]:
     slugs = fetch_default_slugs() if platforms is None else platforms
     results: Dict[str, Dict[str, Any]] = {}
     if not slugs:
@@ -5893,7 +5961,8 @@ def fetch_all(*, limit: int = 10, region: str = "US", timeout: float = 15.0,
             "platforms": [],
             "cross_platform": [] if cluster else None,
         }
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(slugs))) as pool:
+    max_workers = min(_effective_workers(workers), len(slugs))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {pool.submit(fetch_hot, slug, limit=limit, region=region, timeout=timeout): slug
                    for slug in slugs}
         for future in concurrent.futures.as_completed(futures):
@@ -6098,7 +6167,8 @@ def doctor_payload() -> Dict[str, Any]:
             "proxy_auto": dict(_PROXY_AUTO), "platforms": rows}
 
 
-def doctor_live(timeout: float = 10.0, platforms: Optional[List[str]] = None) -> Dict[str, Any]:
+def doctor_live(timeout: float = 10.0, platforms: Optional[List[str]] = None,
+                workers: Optional[int] = None) -> Dict[str, Any]:
     """Probe every platform with a real 1-item fetch (cache bypassed) and report latency."""
     slugs = fetch_default_slugs() if platforms is None else platforms
     readiness = {row["platform"]: row for row in doctor_payload()["platforms"]}
@@ -6125,7 +6195,8 @@ def doctor_live(timeout: float = 10.0, platforms: Optional[List[str]] = None) ->
 
     try:
         if slugs:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(slugs))) as pool:
+            max_workers = min(_effective_workers(workers), len(slugs))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                 for slug, res, latency in pool.map(probe, slugs):
                     base = readiness.get(slug, {"ready": False, "mode": "unknown"})
                     rows[slug] = {
@@ -7659,7 +7730,9 @@ def render_notify_md(result: Dict[str, Any]) -> str:
 # CLI
 # --------------------------------------------------------------------------- #
 
-def main(argv: Optional[List[str]] = None) -> int:
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="social-hot",
         description=("Fetch public hot lists / trending topics across 20 social platforms plus "
@@ -7683,13 +7756,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_platforms = sub.add_parser("platforms", help="List supported platforms")
     p_platforms.add_argument("--format", choices=["markdown", "json"], default="markdown")
-    p_platforms.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
-    p_platforms.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
+    _add_sub_common(p_platforms, proxy_help)
 
     p_doctor = sub.add_parser("doctor", help="Show credential / route readiness (use --live to probe)")
     p_doctor.add_argument("--live", action="store_true", help="Probe every platform with a real 1-item fetch")
     p_doctor.add_argument("--platform", default="all", help="With --live: platform slug or 'all'")
     p_doctor.add_argument("--timeout", type=float, default=10.0, help="With --live: per-request timeout seconds")
+    p_doctor.add_argument("--workers", type=int, default=_DEFAULT_WORKERS,
+                          help=f"With --live: max concurrent probes (1-{_MAX_WORKERS}, default {_DEFAULT_WORKERS})")
     p_doctor.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p_doctor.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
     p_doctor.add_argument("--rss-feed", action="append", default=[], metavar="URL",
@@ -7703,6 +7777,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_fetch.add_argument("--limit", type=int, default=10)
     p_fetch.add_argument("--region", default="US", help="Region for x/tiktok/youtube/threads/google_trends/appstore/steam (default US)")
     p_fetch.add_argument("--timeout", type=float, default=15.0)
+    p_fetch.add_argument("--workers", type=int, default=_DEFAULT_WORKERS,
+                         help=f"With 'all': max concurrent platform fetches (1-{_MAX_WORKERS}, default {_DEFAULT_WORKERS})")
     p_fetch.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p_fetch.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
     p_fetch.add_argument("--platforms", default="",
@@ -7731,8 +7807,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_diff.add_argument("--as-of", default="",
                         help="Only use snapshots on or before this date (YYYY-MM-DD)")
     p_diff.add_argument("--format", choices=["markdown", "json"], default="markdown")
-    p_diff.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
-    p_diff.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
+    _add_sub_common(p_diff, proxy_help)
 
     p_prune = sub.add_parser("prune", help="Delete old snapshots, keeping the newest N per platform")
     p_prune.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
@@ -7751,8 +7826,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_trend.add_argument("--as-of", default="",
                         help="Only use snapshots on or before this date (YYYY-MM-DD)")
     p_trend.add_argument("--format", choices=["markdown", "json"], default="markdown")
-    p_trend.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
-    p_trend.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
+    _add_sub_common(p_trend, proxy_help)
 
     p_brief = sub.add_parser("brief", help="Render a daily hot-topic brief from snapshots")
     p_brief.add_argument("--dir", required=True, help="Snapshot directory written by fetch --save-dir")
@@ -7774,8 +7848,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_brief.add_argument("--watch-pack", action="append", default=[], metavar="NAME",
                          help=f"Watch preset pack(s) ({', '.join(list(WATCH_PRESETS) + ['all'])}); repeatable or comma-separated")
     p_brief.add_argument("--format", choices=["markdown", "json", "html"], default="markdown")
-    p_brief.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
-    p_brief.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
+    _add_sub_common(p_brief, proxy_help)
 
     p_notify = sub.add_parser("notify", help="Push the brief / watchlist hits / alerts to webhook channels "
                                                "(WeCom, Feishu, DingTalk, Slack, Discord, Telegram, WhatsApp, LINE, "
@@ -7812,8 +7885,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_notify.add_argument("--dry-run", action="store_true",
                           help="Render the message(s) without sending or updating the state file")
     p_notify.add_argument("--format", choices=["markdown", "json"], default="markdown")
-    p_notify.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"], help="Output language: zh or en")
-    p_notify.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
+    _add_sub_common(p_notify, proxy_help)
 
     p_sched = sub.add_parser("schedule", help="Install/remove the built-in OS schedule "
                                               "(launchd on macOS, crontab on Linux)")
@@ -7854,6 +7926,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_sched.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"],
                          help="For 'install': language of the regenerated brief page (zh default, en)")
 
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = _build_parser()
     args = parser.parse_args(argv)
     try:
         set_proxy(args.proxy)
@@ -7864,6 +7941,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     set_cache(args.cache_minutes)
     set_lang(args.lang)
 
+    handler = _COMMANDS.get(args.cmd)
+    return handler(args) if handler else 1
+
+
+
+def _cmd_platforms(args: argparse.Namespace) -> int:
     if args.cmd == "platforms":
         if args.format == "json":
             print(json.dumps({
@@ -7875,6 +7958,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stdout.write(platforms_md())
         return 0
 
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
     if args.cmd == "doctor":
         if args.live:
             target = args.platform.strip().lower()
@@ -7887,7 +7972,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"Unknown platform(s): {', '.join(bad) or args.platform}. "
                           f"Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
                     return 2
-            live = doctor_live(timeout=args.timeout, platforms=slugs)
+            live = doctor_live(timeout=args.timeout, platforms=slugs,
+                                workers=getattr(args, "workers", None))
             if args.format == "json":
                 print(json.dumps(live, ensure_ascii=False, indent=2))
             else:
@@ -7912,6 +7998,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"- {row['name']:<10} {row['platform']:<12} ready={str(row['ready']):<5} mode={row['mode']}")
         return 0
 
+
+def _cmd_prune(args: argparse.Namespace) -> int:
     if args.cmd == "prune":
         data = prune_snapshots(args.dir, args.keep)
         if args.format == "json":
@@ -7922,14 +8010,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"- removed {rel}")
         return 0
 
+
+def _cmd_diff(args: argparse.Namespace) -> int:
     if args.cmd == "diff":
-        target = args.platform.strip().lower()
-        if target == "all":
-            slugs = None
-        elif target in ADAPTERS:
-            slugs = [target]
-        else:
-            print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
+        try:
+            slugs = _resolve_platform_filter(args.platform)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
             return 2
         try:
             data = diff_snapshots(args.dir, slugs, compare_to=args.compare_to, as_of=args.as_of or None)
@@ -7942,14 +8029,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stdout.write(render_diff_md(data))
         return 0 if any(r["status"] in ("ok", "baseline") for r in data["platforms"]) else 2
 
+
+def _cmd_trend(args: argparse.Namespace) -> int:
     if args.cmd == "trend":
-        target = args.platform.strip().lower()
-        if target == "all":
-            slugs = None
-        elif target in ADAPTERS:
-            slugs = [target]
-        else:
-            print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
+        try:
+            slugs = _resolve_platform_filter(args.platform)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
             return 2
         try:
             data = trend_snapshots(args.dir, slugs, window=args.window, as_of=args.as_of or None,
@@ -7963,14 +8049,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stdout.write(render_trend_md(data))
         return 0 if data["summary"]["platforms_with_trend"] > 0 else 2
 
+
+def _cmd_brief(args: argparse.Namespace) -> int:
     if args.cmd == "brief":
-        target = args.platform.strip().lower()
-        if target == "all":
-            slugs = None
-        elif target in ADAPTERS:
-            slugs = [target]
-        else:
-            print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
+        try:
+            slugs = _resolve_platform_filter(args.platform)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
             return 2
         try:
             watch_kw = resolve_watch(args.watch, args.watch_pack)
@@ -8022,6 +8107,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
         return 0
 
+
+def _cmd_notify(args: argparse.Namespace) -> int:
     if args.cmd == "notify":
         if args.channels:
             if args.format == "json":
@@ -8033,13 +8120,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("notify: --dir is required (or use --channels to list supported webhook channels)",
                   file=sys.stderr)
             return 2
-        target = args.platform.strip().lower()
-        if target == "all":
-            slugs = None
-        elif target in ADAPTERS:
-            slugs = [target]
-        else:
-            print(f"Unknown platform '{args.platform}'. Try: {', '.join(PLATFORM_ORDER)}, all", file=sys.stderr)
+        try:
+            slugs = _resolve_platform_filter(args.platform)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
             return 2
         try:
             watch_kw = resolve_watch(args.watch, args.watch_pack)
@@ -8082,6 +8166,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stdout.write(render_notify_md(result))
         return 0 if result["status"] in ("sent", "partial", "no_changes", "dry_run") else 2
 
+
+def _cmd_schedule(args: argparse.Namespace) -> int:
     if args.cmd == "schedule":
         rc, text = run_schedule(
             args.action,
@@ -8101,6 +8187,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         (sys.stdout if rc == 0 else sys.stderr).write(text)
         return rc
 
+
+def _cmd_fetch(args: argparse.Namespace) -> int:
     if args.cmd == "fetch":
         target = args.platform.strip().lower()
         if target == "all":
@@ -8115,7 +8203,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print("--platforms did not contain any platform slug", file=sys.stderr)
                     return 2
             data = fetch_all(limit=args.limit, region=args.region, timeout=args.timeout,
-                             platforms=selected, cluster=not args.no_cluster)
+                             platforms=selected, cluster=not args.no_cluster,
+                             workers=getattr(args, "workers", None))
             if getattr(args, "audit_log", ""):
                 append_audit_log(args.audit_log, data["platforms"])
             if args.save_dir:
@@ -8152,6 +8241,38 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if result["status"] == "ok" else 2
 
     return 1
+
+
+def _add_sub_common(parser: argparse.ArgumentParser, proxy_help: str) -> None:
+    """Attach the shared --lang / --proxy flags accepted after any subcommand."""
+    parser.add_argument("--lang", "-L", default=argparse.SUPPRESS, choices=["zh", "en"],
+                        help="Output language: zh or en")
+    parser.add_argument("--proxy", default=argparse.SUPPRESS, help=proxy_help)
+
+
+def _resolve_platform_filter(value: Optional[str]) -> Optional[List[str]]:
+    """Resolve --platform: 'all' -> None, a valid slug -> [slug]; otherwise raise ValueError."""
+    target = str(value or "all").strip().lower()
+    if target == "all":
+        return None
+    if target in ADAPTERS:
+        return [target]
+    raise ValueError(f"Unknown platform '{value}'. Try: {', '.join(PLATFORM_ORDER)}, all")
+
+
+_COMMANDS = {
+    "platforms": _cmd_platforms,
+    "doctor": _cmd_doctor,
+    "prune": _cmd_prune,
+    "diff": _cmd_diff,
+    "trend": _cmd_trend,
+    "brief": _cmd_brief,
+    "notify": _cmd_notify,
+    "schedule": _cmd_schedule,
+    "fetch": _cmd_fetch,
+}
+
+
 
 
 if __name__ == "__main__":

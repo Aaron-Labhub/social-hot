@@ -3221,5 +3221,239 @@ class DocConsistencyTests(unittest.TestCase):
         for channel in hot.WEBHOOK_CHANNELS:
             self.assertIn(f"`{channel['kind']}`", skill, f"SKILL channel list missing {channel['kind']}")
 
+class OptimizationTests(_SnapshotFactoryMixin, unittest.TestCase):
+    """Coverage for the 0.16.0 reliability, concurrency, cache and UI improvements."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="social-hot-opt-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _http_error(self, code, retry_after=None):
+        headers = email.message.Message()
+        if retry_after is not None:
+            headers["Retry-After"] = retry_after
+        return urllib.error.HTTPError("https://example.com", code, "err", headers, None)
+
+    def tearDown(self):
+        hot._TLS.deadline = None
+        hot._TLS.live_probe = False
+        hot._TLS.slug = None
+
+    def test_opener_cache_reuses_per_proxy(self):
+        saved = dict(hot._OPENER_CACHE)
+        hot._OPENER_CACHE.clear()
+        try:
+            direct = hot._opener_for(None)
+            self.assertIs(direct, hot._opener_for(None))
+            proxied = hot._opener_for("http://127.0.0.1:7890")
+            self.assertIs(proxied, hot._opener_for("http://127.0.0.1:7890"))
+            self.assertIsNot(direct, proxied)
+        finally:
+            hot._OPENER_CACHE.clear()
+            hot._OPENER_CACHE.update(saved)
+
+    def test_request_once_handles_gzip_and_raw_deflate(self):
+        import gzip
+        import zlib
+        from unittest.mock import patch
+
+        class FakeResp:
+            def __init__(self, raw, encoding):
+                self.status = 200
+                self.headers = {"Content-Encoding": encoding}
+                self._raw = raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._raw
+
+        class FakeOpener:
+            def __init__(self, resp):
+                self.resp = resp
+
+            def open(self, req, timeout=None):
+                return self.resp
+
+        with patch.object(hot, "_opener_for", return_value=FakeOpener(FakeResp(gzip.compress(b"hello"), "gzip"))):
+            self.assertEqual(hot._request_once("GET", "https://example.com", {}, None, 5)[1], b"hello")
+        raw_deflate = zlib.compress(b"world")[2:-4]
+        with patch.object(hot, "_opener_for", return_value=FakeOpener(FakeResp(raw_deflate, "deflate"))):
+            self.assertEqual(hot._request_once("GET", "https://example.com", {}, None, 5)[1], b"world")
+
+    def test_request_once_bad_compression_is_parse_error(self):
+        from unittest.mock import patch
+
+        class FakeResp:
+            status = 200
+            headers = {"Content-Encoding": "gzip"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b"\x1f\x8bnot-a-valid-gzip-stream"
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                return FakeResp()
+
+        with patch.object(hot, "_opener_for", return_value=FakeOpener()):
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot._request_once("GET", "https://example.com", {}, None, 5)
+        self.assertEqual(ctx.exception.code, "parse_error")
+
+    def test_http_request_skips_retry_when_deadline_tight(self):
+        import time as _time
+        from unittest.mock import patch
+
+        def fake_once(*args, **kwargs):
+            raise self._http_error(429, "5")
+
+        hot._TLS.deadline = _time.monotonic() + 0.2
+        with patch.object(hot, "_request_once", side_effect=fake_once), \
+             patch.object(hot.time, "sleep") as sleep:
+            with self.assertRaises(hot.FetchError) as ctx:
+                hot.http_request("GET", "https://example.com", retries=1)
+        self.assertEqual(ctx.exception.code, "http_429")
+        sleep.assert_not_called()
+
+    def test_hot_x_skips_fallback_wait_in_live_probe(self):
+        from unittest.mock import patch
+
+        html_text = '<a href="https://x.com/search?q=foo">Foo</a>'
+        hot._TLS.live_probe = True
+        with patch.object(hot, "http_json", return_value={}), \
+             patch.object(hot, "http_text", return_value=html_text), \
+             patch.object(hot.time, "sleep") as sleep:
+            items, backend = hot.hot_x(2, "US", 5)
+        self.assertEqual(backend, "trends24_html")
+        self.assertEqual(len(items), 1)
+        sleep.assert_not_called()
+
+    def test_effective_workers_bounds(self):
+        self.assertEqual(hot._effective_workers(None), 12)
+        self.assertEqual(hot._effective_workers(0), 1)
+        self.assertEqual(hot._effective_workers(5), 5)
+        self.assertEqual(hot._effective_workers(999), 32)
+
+    def test_fetch_all_respects_workers(self):
+        from unittest.mock import patch
+        import concurrent.futures
+
+        seen = {}
+        real = concurrent.futures.ThreadPoolExecutor
+
+        def factory(*args, **kwargs):
+            seen["max_workers"] = kwargs.get("max_workers")
+            return real(*args, **kwargs)
+
+        ok = {"platform": "bilibili", "status": "ok", "items": [], "count": 0}
+        with patch.object(hot.concurrent.futures, "ThreadPoolExecutor", side_effect=factory), \
+             patch.object(hot, "fetch_hot", return_value=ok):
+            hot.fetch_all(platforms=["bilibili", "weibo", "zhihu", "x", "douyin"], workers=3)
+        self.assertEqual(seen["max_workers"], 3)
+
+    def test_doctor_live_respects_workers(self):
+        from unittest.mock import patch
+        import concurrent.futures
+
+        seen = {}
+        real = concurrent.futures.ThreadPoolExecutor
+
+        def factory(*args, **kwargs):
+            seen["max_workers"] = kwargs.get("max_workers")
+            return real(*args, **kwargs)
+
+        ok = {"platform": "bilibili", "status": "ok", "items": [], "count": 0}
+        with patch.object(hot.concurrent.futures, "ThreadPoolExecutor", side_effect=factory), \
+             patch.object(hot, "fetch_hot", return_value=ok):
+            res = hot.doctor_live(platforms=["bilibili", "weibo", "zhihu", "x"], workers=2)
+        self.assertEqual(seen["max_workers"], 2)
+        self.assertEqual(res["summary"]["ok"], 4)
+
+    def test_cli_workers_flag_help_and_dispatch(self):
+        from unittest.mock import patch
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit):
+                hot.main(["fetch", "--help"])
+        self.assertIn("--workers", buf.getvalue())
+        seen = {}
+        with patch.object(hot, "fetch_all", side_effect=lambda **kw: seen.update(kw) or {
+            "platforms": [], "summary": {"ok": 0, "failed": 0, "total": 0}}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc = hot.main(["fetch", "all", "--workers", "4", "--format", "json"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(seen["workers"], 4)
+
+    def test_cache_path_isolated_by_proxy(self):
+        saved = dict(hot._PROXY_RULES)
+        try:
+            hot.set_proxy(None)
+            direct_x = hot._cache_path("x", 10, "US")
+            direct_bili = hot._cache_path("bilibili", 10, "US")
+            hot.set_proxy("intl=http://127.0.0.1:7890,cn=direct")
+            self.assertEqual(hot._cache_path("bilibili", 10, "US"), direct_bili)
+            proxied_x = hot._cache_path("x", 10, "US")
+            self.assertNotEqual(proxied_x, direct_x)
+            hot.set_proxy("intl=http://127.0.0.1:7891,cn=direct")
+            self.assertNotEqual(hot._cache_path("x", 10, "US"), proxied_x)
+        finally:
+            hot._PROXY_RULES = saved
+
+    def test_write_cache_is_atomic(self):
+        saved = hot._CACHE_DIR
+        try:
+            hot._CACHE_DIR = os.path.join(self.tmp, "cache")
+            target = hot._cache_path("bilibili", 10, "US")
+            hot._write_cache(target, {"status": "ok", "count": 1})
+            with open(target, "r", encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["count"], 1)
+            self.assertFalse(os.path.exists(target + ".tmp"))
+        finally:
+            hot._CACHE_DIR = saved
+
+    def test_resolve_platform_filter(self):
+        self.assertIsNone(hot._resolve_platform_filter("all"))
+        self.assertIsNone(hot._resolve_platform_filter(None))
+        self.assertEqual(hot._resolve_platform_filter("BILIBILI"), ["bilibili"])
+        with self.assertRaises(ValueError):
+            hot._resolve_platform_filter("bogus")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = hot.main(["diff", "--dir", self.tmp, "--platform", "bogus"])
+        self.assertEqual(rc, 2)
+        self.assertIn("Unknown platform", err.getvalue())
+
+    def test_change_expand_toggle_in_html(self):
+        self.write_snapshot("bilibili", "20261219T090000000000", "2026-12-19T09:00:00+08:00", [
+            hot.item(1, "话题A", "https://example.com/a"),
+        ])
+        self.write_snapshot("bilibili", "20261219T100000000000", "2026-12-19T10:00:00+08:00", [
+            hot.item(1, "话题B", "https://example.com/b"),
+        ])
+        data = hot.brief_snapshots(self.tmp, date="2026-12-19", top=3)
+        html_text = hot.render_brief_html(data)
+        self.assertIn('data-change-toggle="1"', html_text)
+        self.assertIn("全部展开", html_text)
+        self.assertIn("Expand all", html_text)
+        self.assertIn("changeToggle.addEventListener", html_text)
+
+    def test_main_is_split_into_handlers(self):
+        self.assertEqual(set(hot._COMMANDS), {
+            "platforms", "doctor", "prune", "diff", "trend", "brief", "notify", "schedule", "fetch"})
+        import inspect
+        self.assertLess(len(inspect.getsource(hot.main).splitlines()), 30)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

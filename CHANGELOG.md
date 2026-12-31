@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.0 (2026-12-31)
+
+- **Fetch reliability**: cached urllib openers and a shared SSL context per proxy route (`_opener_for`) instead of rebuilding both on every request; gzip/deflate decompression errors now surface as `parse_error` and raw deflate payloads are accepted; `http_request` only retries when the remaining deadline leaves room for backoff plus a real attempt; `hot_x` fallback wait respects the hard deadline and is skipped during `doctor --live`
+- **Concurrency & caching**: raised the default concurrent fetch/probe limit from 8 to 12 and added `--workers N` (1–32) to `fetch` and `doctor --live`; 21 platforms now complete in 2 waves instead of 3. Cache writes are atomic (`os.replace`) and cache keys are namespaced by proxy fingerprint when a proxy is active (direct-cache paths unchanged)
+- **Maintainability**: split the 493-line `main()` into `_build_parser()` and nine `_cmd_*` handlers dispatched via `_COMMANDS`; extracted `_resolve_platform_filter()` to remove four duplicated `--platform` validation blocks
+- **HTML brief interaction**: added a bilingual 「全部展开 / 全部收起」 (Expand all / Collapse all) toggle for the collapsible change cards
+- Offline tests grow to 174 and pass on Python 3.9+; rendered HTML, CLI output and snapshot formats remain backward compatible
+
 ## 0.15.1 (2026-12-24)
 
 - Refactored `render_brief_html` (515 lines) into 11 cohesive `_brief_*_html` helpers (bilingual spans, stale banner, baseline hint, date navigator, toolbar, stat cards, cross-platform topics, change cards, trend tables, platform cards, data notes); `render_brief_html` is now a 124-line orchestrator. The rendered HTML is byte-identical to 0.15.0 (checked across 14 datasets: zh/en, `--top` 0/1/5, refresh, stale banner, archive mode, date navigation, baseline-only, minimal)
